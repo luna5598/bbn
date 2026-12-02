@@ -36,18 +36,24 @@ def configure_proxy():
 def render_alerts(summary, replay, inputs):
     cutoff = summary["closed_scan_ms"]
     lines = []
-    for alert in replay["rules"]["baseline"]["alerts"]:
-        if alert["signal_ts"] != cutoff:
-            continue
-        symbol, period = alert["symbol"], alert["impulse_period"]
-        interval = Q if period == "15m" else H
-        candles = bars(inputs / f"{symbol}-{period}.json.gz", interval, cutoff // interval * interval)
-        features = closed_activity(candles[-25:], interval, cutoff, period)
-        change = features[f"price_change_{period}"]
-        volume = features[f"volume_ratio_{period}"]
-        close = features[f"price_close_{period}"]
-        high = features[f"prior_high_{period}"]
-        lines.append(f"{symbol}｜{period} 放量突破｜{change:+.2f}%｜量 {volume:.2f} 倍｜收 {close:.10g}｜前高 {high:.10g}")
+    impulses = (
+        (replay["rules"]["baseline"]["alerts"], "放量突破", "high", "前高"),
+        (replay.get("short_breakdown_alerts", []), "空头观察·放量破位", "low", "前低"),
+    )
+    for alerts, title, boundary, boundary_label in impulses:
+        for alert in alerts:
+            if alert["signal_ts"] != cutoff:
+                continue
+            symbol, period = alert["symbol"], alert["impulse_period"]
+            interval = Q if period == "15m" else H
+            candles = bars(inputs / f"{symbol}-{period}.json.gz", interval, cutoff // interval * interval)
+            features = closed_activity(candles[-25:], interval, cutoff, period)
+            change = features[f"price_change_{period}"]
+            volume = features[f"volume_ratio_{period}"]
+            close = features[f"price_close_{period}"]
+            level = features[f"prior_{boundary}_{period}"]
+            lines.append(f"{symbol}｜{period} {title}｜{change:+.2f}%｜量 {volume:.2f} 倍"
+                         f"｜收 {close:.10g}｜{boundary_label} {level:.10g}")
     for alert in replay["rules"]["hour_up"]["alerts"]:
         if alert["signal_ts"] != cutoff:
             continue

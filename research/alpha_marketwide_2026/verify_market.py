@@ -33,6 +33,14 @@ def verify(folder, output):
         assert sign_counts(changes) == summary["breadth_4h"]
         detail = unpack(directory/"replay.json.gz")
         assert len(detail["events"]) == summary["independent_price_events"]
+        if "short_breakdown_alerts" in detail:
+            alerts = detail["short_breakdown_alerts"]
+            signals = {(r["symbol"], r["signal_ts"]) for r in alerts}
+            assert len(signals) == len(alerts) == summary["short_breakdown"]["replay_alerts"]
+            assert all(s in expected and summary["start_ms"] <= ts <= cutoff for s, ts in signals)
+            current_shorts = {s for s, ts in signals if ts == cutoff}
+            assert len(current_shorts) == summary["short_breakdown"]["current_alerts"]
+            assert current_shorts == {s for s, row in rows.items() if row["short_breakdown_fresh_alert"] == "True"}
         for arm, record in detail["rules"].items():
             results=summary["rules"][arm]
             signals = {(r["symbol"],r["signal_ts"]) for r in record["alerts"]}

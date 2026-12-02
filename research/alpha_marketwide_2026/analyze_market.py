@@ -138,13 +138,18 @@ def analyze(folder, output, scope):
                 after_hit=first+Q
         row.setdefault("coverage","short_history")
         row.setdefault("eligible", False)
-    episodes, baseline = {}, []
+    episodes, baseline, short_breakdowns = {}, [], []
     for ts, radar in sorted(frames.items()):
         ranked=sorted(radar,key=strategy.radar_rank_key,reverse=True)
         fresh=ranked_episode_selection(ranked,ts,episodes)
         if ts>=start:
             baseline.extend({"symbol":r["symbol"],"signal_ts":ts,"order":n,"impulse_period":r["impulse_period"]}
                             for n,r in enumerate(fresh) if r["side"]=="多" and r["stage"]=="impulse")
+            short_breakdowns.extend(
+                {"symbol": r["symbol"], "signal_ts": ts, "order": n, "impulse_period": r["impulse_period"]}
+                for n, r in enumerate(fresh) if r["side"] == "空" and r["stage"] == "impulse"
+            )
+    current_shorts = {r["symbol"] for r in short_breakdowns if r["signal_ts"] == cutoff}
     structural,_=P.select(candidate_rows,"hour_up")
     config=P.read(P.EXECUTION_PLAN)
     results={}
@@ -187,6 +192,7 @@ def analyze(folder, output, scope):
     for s,row in current.items():
         row.setdefault("baseline_fresh_alert",False if row.get("coverage")=="ok" else None)
         row.setdefault("hour_up_fresh_alert",False if row.get("coverage")=="ok" else None)
+        row["short_breakdown_fresh_alert"] = s in current_shorts if row["coverage"] == "ok" else None
     now_peers=state[cutoff]
     moves=[r["ticker_change_24h_pct"] for r in current.values()]
     volume=sum(r["ticker_quote_usdt"] for r in current.values())
@@ -200,13 +206,15 @@ def analyze(folder, output, scope):
         "regimes":regimes,"independent_price_events":len(events),"historical_symbols_with_mature_paths":len({s for s,t in outcomes}),
         "mature_symbol_scans":len(outcomes),"current_hour_strokes":dict(Counter(r["hour_stroke"] for r in current.values() if "hour_stroke" in r)),
         "current_15m_points":dict(Counter(r["chanlun_15m"] for r in current.values() if "chanlun_15m" in r)),
-        "rules":results,"excluded_series":excluded}
+        "rules":results,"excluded_series":excluded,
+        "short_breakdown":{"current_alerts":len(current_shorts),"replay_alerts":len(short_breakdowns)}}
     assert sum(g["scans"] for g in regimes.values())==len(outcomes)
     assert summary["tickers_24h"]["n"]==len(roster)
     output.mkdir(parents=True,exist_ok=True)
     P.dump(output/"summary.json",summary)
     (output/"replay.json.gz").write_bytes(gzip.compress(json.dumps(
-        {"events":events,"rules":audit_rows},ensure_ascii=False,allow_nan=False,
+        {"events":events,"rules":audit_rows,"short_breakdown_alerts":short_breakdowns},
+        ensure_ascii=False,allow_nan=False,
         separators=(",",":")).encode(),mtime=0))
     with (output/"market.csv").open("w",encoding="utf-8-sig",newline="") as f:
         writer=csv.DictWriter(f,fieldnames=sorted(set().union(*(r.keys() for r in current.values()))))
