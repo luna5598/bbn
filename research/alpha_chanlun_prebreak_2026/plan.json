@@ -1,0 +1,47 @@
+{
+  "revision": "alpha_chanlun_below_prior_high_v1",
+  "declared_date_jst": "2026-11-17",
+  "purpose": "Test fresh structural buy points below the existing rolling 24h breakout threshold, without requiring an earlier impulse alert. This does not assert that the coin has never broken out previously.",
+  "windows": {
+    "context": ["january", "february", "march", "april", "may", "june"],
+    "comparison": ["july", "august", "september_validation", "october_validation"]
+  },
+  "source": "Reuse exactly the ten pinned historical rosters, date windows, checksum-verified 15m archives and identity guards from alpha_rolling_breakout_2026. These dates and retrospective Alpha rosters have been studied before; neither group is an unseen holdout.",
+  "signal": {
+    "scan_minutes": [15, 45],
+    "history_bars": 199,
+    "minimum_closed_quarters": 100,
+    "liquidity_min_quote_24h": 5000000,
+    "points": ["二买", "三买"],
+    "max_structure_age_hours": 3,
+    "threshold": "Highest high in the 96 closed quarters from decision-25h through decision-1h, excluding the final rolling hour. Require latest closed 15m close <= threshold.",
+    "freshness": "Read the existing classifier using closed bars only. A long second/third-buy endpoint must strictly advance the per-symbol endpoint watermark. Mark a new endpoint as seen before checking age, price, hourly direction or rank. An endpoint is never retried, including after loss of hourly confirmation, rejection or label changes. Process warmup scans to seed the watermark; skip identity/liquidity-ineligible scans.",
+    "validity": "Require 0 < classified structural stop < current close and a positive 14-period 15m ATR. Existing classifier rejects invalidated structural points. Structural stop is an admission check only in this entry-isolation experiment."
+  },
+  "arms": {
+    "point_only": "Control: the fresh 15m second/third-buy conditions above.",
+    "hour_up": "Primary candidate: the identical first point, admitted only when the last confirmed 1h stroke direction is up. Use up to 199 fully closed UTC hourly candles. Do not wait for a later upward hour."
+  },
+  "ranking": "Each arm independently ranks simultaneous eligible fresh points by prior 24h quote volume descending, then symbol ascending. Keep at most four. Rejected points are not queued or retried.",
+  "execution": {
+    "purge_minutes": 495,
+    "entry_delay_minutes": 15,
+    "stop_atr_multiple": 2,
+    "trail_atr_multiple": 3,
+    "max_hold_hours": 6,
+    "model": "Reuse simulate_next_open and study.evaluate unchanged: next-quarter open after the decision, 2 decision-ATR initial stop, 3 ATR close-based trailing stop active next candle, six-hour timeout, gap-aware stop fill. No profit target. Identity and new-entry liquidity guards retained. Four positions, one per symbol, 0.25% equity risk and 25% notional cap, full cash reserve. Cost scenarios: 0.05% fee plus 0.05% slippage each side, and both doubled."
+  },
+  "labels": "Reuse independent six-hour +10% price events from the existing audit with the identical 495-minute purge. Report alerts, hits, independent event coverage and >=60-minute, >=3%-room early coverage. Also measure actual accepted entries and whether the position survives the entire first-hit candle. Labels never enter selection.",
+  "review": {
+    "arm": "hour_up",
+    "minimum_comparison_trades": 50,
+    "minimum_comparison_symbols": 3,
+    "minimum_positive_comparison_windows": 3,
+    "minimum_double_cost_mean_r": 0.1,
+    "require_positive_context_mean_r": true,
+    "require_positive_after_removing_best_symbol": true,
+    "minimum_comparison_early_event_fraction": 0.1,
+    "meaning": "Necessary screening conditions only, not proof of profitability or authorization for live trading. No tuning of this rule after reading its outcomes."
+  },
+  "limits": "Historical membership and selection bias; repeated use of date windows; 15m OHLC execution estimates; fees/slippage modeled; actual funding excluded. Cash returns restart per historical window and must not be summed into a continuous account return. A positive screen would still require actual funding review and a new frozen forward sample."
+}

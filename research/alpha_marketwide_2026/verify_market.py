@@ -1,0 +1,60 @@
+"""Reconcile roster, market breadth, event counts and accepted trades to raw inputs."""
+from argparse import ArgumentParser
+from collections import Counter
+import csv
+import json
+from pathlib import Path
+
+from fetch_market import Q, H, parse_tokens, resolve, unpack
+from analyze_market import sign_counts
+
+
+def verify(folder, output):
+    meta = json.loads((folder / "capture.json").read_text())
+    specs, _ = resolve(parse_tokens(unpack(folder / "alpha.json.gz")),
+                       unpack(folder / "official_contracts.json.gz"), meta["server_ms"])
+    tickers = {r["symbol"]:r for r in unpack(folder/"official_tickers.json.gz")}
+    for scope in ("online","all"):
+        directory = output/scope
+        with (directory/"market.csv").open(encoding="utf-8-sig") as f:
+            rows = {r["symbol"]:r for r in csv.DictReader(f)}
+        expected = {s for s, spec in specs.items() if scope=="all" or any(
+            t["offline"] is False and t["fullyDelisted"] is False for t in spec["tokens"])}
+        assert expected == rows.keys()
+        summary = json.loads((directory/"summary.json").read_text())
+        assert summary["tickers_24h"] == sign_counts([float(tickers[s]["priceChangePercent"]) for s in expected])
+        cutoff = meta["cutoff_ms"]
+        changes = []
+        for symbol, data in rows.items():
+            if not data.get("change_4h_pct"): continue
+            candles = unpack(folder/(symbol+"-15m.json.gz"))
+            prices = {int(r[0])+Q:float(r[4]) for r in candles}
+            changes.append(100*(prices[cutoff]/prices[cutoff-4*H]-1))
+        assert sign_counts(changes) == summary["breadth_4h"]
+        detail = unpack(directory/"replay.json.gz")
+        assert len(detail["events"]) == summary["independent_price_events"]
+        for arm, record in detail["rules"].items():
+            results=summary["rules"][arm]
+            signals = {(r["symbol"],r["signal_ts"]) for r in record["alerts"]}
+            assert len(signals)==len(record["alerts"])
+            assert not any(ts>cutoff for _,ts in signals)
+            assert sum(ts==cutoff for _,ts in signals)==results["current_alerts"]
+            labels=record["mature_alert_labels"]
+            assert len(labels)==results["mature_alerts"]
+            assert all(r["signal_ts"]+Q+6*H<=cutoff for r in labels)
+            assert sum(r["first_ten_bar"] is not None for r in labels)==results["hits"]
+            for scenario, ledger in record["trades"].items():
+                summary_cost=results["portfolios"][scenario]
+                assert len(ledger)==summary_cost["trades"]
+                assert all((t["symbol"],t["signal_ts"]) in signals and
+                           t["entry_ts"]==t["signal_ts"]+Q and t["exit_ts"]<=cutoff for t in ledger)
+                if ledger: assert abs(sum(t["R"] for t in ledger)/len(ledger)-summary_cost["mean_R"])<1e-10
+        print(scope,len(rows),"symbols; breadth, maturity and both costed ledgers verified")
+
+
+if __name__=="__main__":
+    p=ArgumentParser(description=__doc__)
+    p.add_argument("directory",type=Path)
+    p.add_argument("output",type=Path)
+    args=p.parse_args()
+    verify(args.directory,args.output)
