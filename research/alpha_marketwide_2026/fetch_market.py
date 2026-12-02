@@ -21,6 +21,15 @@ API = "https://fapi.binance.com/fapi/v1/"
 Q, H = 900000, 3600000
 
 
+def scan_cutoff(timestamp):
+    return (timestamp-Q)//(2*Q)*(2*Q)+Q
+
+
+def alpha_online(instrument):
+    return any(t.get("offline") is False and t.get("fullyDelisted") is False
+               for t in instrument["tokens"])
+
+
 def unpack(path):
     return json.loads(gzip.decompress(path.read_bytes()))
 
@@ -36,7 +45,7 @@ def request(url):
         return stream.read()
 
 
-def fetch(folder):
+def fetch(folder, *, scope="all", workers=5):
     folder.mkdir(parents=True, exist_ok=True)
     for name, url in (("server", API+"time"), ("alpha", ALPHA_URL), ("official_contracts", API+"exchangeInfo"),
                       ("official_tickers", API+"ticker/24hr")):
@@ -47,10 +56,13 @@ def fetch(folder):
     tickers = unpack(folder/"official_tickers.json.gz")
     universe, meta = resolve(parse_tokens(unpack(folder/"alpha.json.gz")),
                              unpack(folder/"official_contracts.json.gz"), server)
+    if scope == "online":
+        universe = {symbol: instrument for symbol, instrument in universe.items()
+                    if alpha_online(instrument)}
     prices = {r["symbol"]: r for r in tickers}
     if not universe or any(s not in prices or abs(int(prices[s]["closeTime"])-server)>120000 for s in universe):
         raise ValueError("Market tickers missing or out of sync with capture clock")
-    cutoff = (server-Q)//(2*Q)*(2*Q)+Q
+    cutoff = scan_cutoff(server)
     abort = threading.Event()
     def one(symbol, interval):
         if abort.is_set():
@@ -83,7 +95,7 @@ def fetch(folder):
         except (OSError, ValueError) as e:
             return symbol, interval, str(e)
     errors = []
-    with ThreadPoolExecutor(max_workers=5) as pool:
+    with ThreadPoolExecutor(max_workers=workers) as pool:
         futures = [pool.submit(one,s,i) for s in sorted(universe) for i in ("15m","1h")]
         for n, f in enumerate(as_completed(futures), 1):
             s, i, error = f.result()
@@ -96,9 +108,12 @@ def fetch(folder):
                                                if p.stem.split(".")[0] not in ("contracts","tickers")}}
     (folder/"capture.json").write_text(json.dumps(info,ensure_ascii=False,allow_nan=False))
     print("roster",len(universe),"errors",len(errors),"cutoff",cutoff, flush=True)
+    return info
 
 
 if __name__ == "__main__":
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory",type=Path,help="Separate directory per snapshot; rerunning resumes that snapshot.")
-    fetch(parser.parse_args().directory)
+    parser.add_argument("--scope", choices=("online", "all"), default="all")
+    args=parser.parse_args()
+    fetch(args.directory, scope=args.scope)

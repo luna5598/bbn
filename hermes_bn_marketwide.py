@@ -1,0 +1,106 @@
+#!/usr/bin/env python3
+"""Emit current Alpha alerts for a Hermes script-only cron job."""
+
+from contextlib import redirect_stdout
+from datetime import datetime
+import fcntl
+import json
+import os
+from pathlib import Path
+import sys
+from tempfile import TemporaryDirectory
+import time
+from zoneinfo import ZoneInfo
+
+sys.path.insert(0, str(Path(__file__).resolve().parent / "research/alpha_marketwide_2026"))
+from fetch_market import H, Q, fetch, scan_cutoff, unpack
+from analyze_market import analyze, bars, closed_activity
+
+
+def configure_proxy():
+    proxy = os.environ.get("BN_PROXY") or os.environ.get("BINANCE_FUTURES_PROXY")
+    if not proxy:
+        env_file = Path(os.environ.get("BN_ENV_FILE", Path.home() / ".hermes/.env"))
+        try:
+            for line in env_file.read_text(encoding="utf-8").splitlines():
+                key, _, value = line.partition("=")
+                if key.strip() == "BINANCE_FUTURES_PROXY":
+                    proxy = value.strip().strip("\"'")
+                    break
+        except FileNotFoundError:
+            pass
+    if proxy:
+        os.environ["https_proxy"] = proxy
+
+
+def render_alerts(summary, replay, inputs):
+    cutoff = summary["closed_scan_ms"]
+    lines = []
+    for alert in replay["rules"]["baseline"]["alerts"]:
+        if alert["signal_ts"] != cutoff:
+            continue
+        symbol, period = alert["symbol"], alert["impulse_period"]
+        interval = Q if period == "15m" else H
+        candles = bars(inputs / f"{symbol}-{period}.json.gz", interval, cutoff // interval * interval)
+        features = closed_activity(candles[-25:], interval, cutoff, period)
+        change = features[f"price_change_{period}"]
+        volume = features[f"volume_ratio_{period}"]
+        close = features[f"price_close_{period}"]
+        high = features[f"prior_high_{period}"]
+        lines.append(f"{symbol}｜{period} 放量突破｜{change:+.2f}%｜量 {volume:.2f} 倍｜收 {close:.10g}｜前高 {high:.10g}")
+    for alert in replay["rules"]["hour_up"]["alerts"]:
+        if alert["signal_ts"] != cutoff:
+            continue
+        lines.append(f"{alert['symbol']}｜15m 缠论{alert['point']}｜1h 笔向上｜收 {alert['signal_close']:.10g}")
+    if not lines:
+        return ""
+    stamp = datetime.fromtimestamp(cutoff / 1000, ZoneInfo("Asia/Tokyo"))
+    header = f"币安 Alpha｜{stamp:%m-%d %H:%M} 日本时间｜扫描 {summary['roster']} 个合约"
+    return "\n".join([header, *lines])
+
+
+def run(state):
+    state.mkdir(parents=True, exist_ok=True)
+    with (state / "scan.lock").open("a", encoding="utf-8") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        cutoff = scan_cutoff(time.time_ns() // 1_000_000)
+        destination = state / str(cutoff)
+        if destination.exists():
+            return
+        configure_proxy()
+        with TemporaryDirectory(prefix=".scan-", dir=state) as directory:
+            inputs = Path(directory) / "input"
+            output = Path(directory) / "output"
+            with redirect_stdout(sys.stderr):
+                capture = fetch(inputs, scope="online", workers=16)
+                if capture["cutoff_ms"] != cutoff:
+                    raise ValueError("币安行情截止与本轮扫描时点不一致")
+                if capture["errors"]:
+                    raise ValueError(f"{len(capture['errors'])} 路 K 线采集失败")
+                analyze(inputs, output, "online")
+            summary = json.loads((output / "summary.json").read_text(encoding="utf-8"))
+            if summary["excluded_series"]:
+                raise ValueError(f"{len(summary['excluded_series'])} 个合约的 K 线未通过校验")
+            if scan_cutoff(time.time_ns() // 1_000_000) != cutoff:
+                raise ValueError("扫描已超过本轮时点")
+            message = render_alerts(summary, unpack(output / "replay.json.gz"), inputs)
+            output.rename(destination)
+        if message:
+            print(message, flush=True)
+
+
+def main():
+    state = Path(os.environ.get("BN_STATE_DIR", Path.home() / ".hermes/state/bbn"))
+    try:
+        run(state / "alpha-marketwide")
+    except (OSError, ValueError) as exc:
+        print(f"Alpha 扫描失败：{exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -11,7 +11,7 @@ from pathlib import Path
 from statistics import median
 import sys
 
-from fetch_market import ROOT, Q, H, unpack
+from fetch_market import ROOT, Q, H, alpha_online, unpack
 sys.path.insert(0, str(ROOT / "research/alpha_chanlun_prebreak_2026"))
 import study_prebreak as P
 from audit_alerts import assess, first_ten
@@ -59,8 +59,6 @@ def analyze(folder, output, scope):
     cutoff = capture["cutoff_ms"]
     start = cutoff-72*H
     mature = cutoff - (6*H+Q)
-    def alpha_online(instrument):
-        return any(t.get("offline") is False and t.get("fullyDelisted") is False for t in instrument["tokens"])
     roster = {s: v for s, v in capture["matches"].items() if scope == "all" or alpha_online(v)}
     quotes, excluded = {}, {}
     frames, candidate_rows, state, eligible = defaultdict(list), [], defaultdict(dict), set()
