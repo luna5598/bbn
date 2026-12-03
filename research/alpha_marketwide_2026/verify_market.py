@@ -5,24 +5,38 @@ import csv
 import json
 from pathlib import Path
 
-from fetch_market import Q, H, parse_tokens, resolve, unpack
+from fetch_market import Q, H, SCOPES, parse_tokens, resolve, ticker_fresh, unpack
 from analyze_market import sign_counts
 
 
-def verify(folder, output):
+def verify(folder, output, scopes=None):
     meta = json.loads((folder / "capture.json").read_text())
-    specs, _ = resolve(parse_tokens(unpack(folder / "alpha.json.gz")),
-                       unpack(folder / "official_contracts.json.gz"), meta["server_ms"])
+    exchange = unpack(folder / "official_contracts.json.gz")
+    capture_scope = meta.get("capture_scope", "all")
+    if scopes is None:
+        scopes = ("online", "all") if capture_scope == "all" else (capture_scope,)
+    specs = {}
+    if any(scope != "crypto" for scope in scopes):
+        specs, _ = resolve(parse_tokens(unpack(folder / "alpha.json.gz")), exchange, meta["server_ms"])
     tickers = {r["symbol"]:r for r in unpack(folder/"official_tickers.json.gz")}
-    for scope in ("online","all"):
+    for scope in scopes:
         directory = output/scope
         with (directory/"market.csv").open(encoding="utf-8-sig") as f:
             rows = {r["symbol"]:r for r in csv.DictReader(f)}
-        expected = {s for s, spec in specs.items() if scope=="all" or any(
-            t["offline"] is False and t["fullyDelisted"] is False for t in spec["tokens"])}
+        if scope == "crypto":
+            expected = {s["symbol"] for s in exchange["symbols"]
+                        if s["status"] == "TRADING" and s["quoteAsset"] == "USDT"
+                        and s["contractType"] == "PERPETUAL" and s["underlyingType"] == "COIN"
+                        and s["onboardDate"] <= meta["server_ms"]}
+        else:
+            expected = {s for s, spec in specs.items() if scope=="all" or any(
+                t["offline"] is False and t["fullyDelisted"] is False for t in spec["tokens"])}
         assert expected == rows.keys()
         summary = json.loads((directory/"summary.json").read_text())
-        assert summary["tickers_24h"] == sign_counts([float(tickers[s]["priceChangePercent"]) for s in expected])
+        assert summary["universe_scope"] == scope
+        fresh = {s for s in expected if ticker_fresh(tickers.get(s), meta["server_ms"])}
+        assert fresh == {s for s, row in rows.items() if row.get("ticker_change_24h_pct")}
+        assert summary["tickers_24h"] == sign_counts([float(tickers[s]["priceChangePercent"]) for s in fresh])
         cutoff = meta["cutoff_ms"]
         changes = []
         for symbol, data in rows.items():
@@ -64,5 +78,6 @@ if __name__=="__main__":
     p=ArgumentParser(description=__doc__)
     p.add_argument("directory",type=Path)
     p.add_argument("output",type=Path)
+    p.add_argument("--scope", choices=SCOPES, action="append")
     args=p.parse_args()
-    verify(args.directory,args.output)
+    verify(args.directory,args.output,args.scope)

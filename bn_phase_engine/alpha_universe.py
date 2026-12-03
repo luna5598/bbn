@@ -91,14 +91,17 @@ def membership(tokens, as_of_ts=None):
     return unique, excluded
 
 
+def eligible_coin_perps(exchange_info, as_of_ts=None):
+    return [s for s in exchange_info.get("symbols", [])
+            if s.get("status") == "TRADING" and s.get("contractType") == "PERPETUAL"
+            and s.get("quoteAsset") == "USDT" and s.get("underlyingType") == "COIN"
+            and (as_of_ts is None or int(s.get("onboardDate") or 0) <= as_of_ts)]
+
+
 def resolve(tokens, exchange_info, as_of_ts=None):
     groups, excluded = membership(tokens, as_of_ts)
     matches = {}
-    eligible = [s for s in exchange_info.get("symbols", [])
-                if s.get("status") == "TRADING" and s.get("contractType") == "PERPETUAL"
-                and s.get("quoteAsset") == "USDT" and s.get("underlyingType") == "COIN"
-                and (as_of_ts is None or int(s.get("onboardDate") or 0) <= as_of_ts)]
-    for spec in eligible:
+    for spec in eligible_coin_perps(exchange_info, as_of_ts):
         candidates = groups.get(str(spec.get("baseAsset") or "").upper())
         if candidates:
             matches[spec["symbol"]] = {"tokens": candidates, "perp_onboard_ts": spec.get("onboardDate")}

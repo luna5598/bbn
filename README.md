@@ -9,6 +9,8 @@ python3 research/alpha_marketwide_2026/fetch_market.py "$run/input" --scope onli
 python3 research/alpha_marketwide_2026/analyze_market.py "$run/input" "$run/output" --scope online
 ```
 
+扫描全部在交易的 USDT 加密资产永续时，两条命令都改用 `--scope crypto`。名单按币安合约信息动态生成。
+
 扫描结果见 `summary.json` 和 `market.csv`。每轮使用独立目录。VPS 定时执行可设在每小时 :16、:46。
 
 ### Hermes → Telegram
@@ -20,3 +22,5 @@ mkdir -p ~/.hermes/scripts
 printf '%s\n' '#!/bin/sh' 'exec python3 "$HOME/bbn/hermes_bn_marketwide.py"' > ~/.hermes/scripts/bbn-alpha.sh
 hermes cron create '16,46 * * * *' --name bbn-alpha --script bbn-alpha.sh --no-agent --deliver telegram
 ```
+
+全市场提醒使用 `python3 ~/bbn/hermes_bn_marketwide.py --scope crypto`，结果按扫描范围分目录保存。

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Emit current Alpha alerts for a Hermes script-only cron job."""
+"""Emit current market alerts for a Hermes script-only cron job."""
 
+import argparse
 from contextlib import redirect_stdout
 from datetime import datetime
 import fcntl
@@ -61,11 +62,12 @@ def render_alerts(summary, replay, inputs):
     if not lines:
         return ""
     stamp = datetime.fromtimestamp(cutoff / 1000, ZoneInfo("Asia/Tokyo"))
-    header = f"币安 Alpha｜{stamp:%m-%d %H:%M} 日本时间｜扫描 {summary['roster']} 个合约"
+    market = "币安全部加密 USDT 永续" if summary["universe_scope"] == "crypto" else "币安 Alpha"
+    header = f"{market}｜{stamp:%m-%d %H:%M} 日本时间｜扫描 {summary['roster']} 个合约"
     return "\n".join([header, *lines])
 
 
-def run(state):
+def run(state, scope="online"):
     state.mkdir(parents=True, exist_ok=True)
     with (state / "scan.lock").open("a", encoding="utf-8") as lock:
         try:
@@ -81,12 +83,12 @@ def run(state):
             inputs = Path(directory) / "input"
             output = Path(directory) / "output"
             with redirect_stdout(sys.stderr):
-                capture = fetch(inputs, scope="online", workers=16)
+                capture = fetch(inputs, scope=scope, workers=16)
                 if capture["cutoff_ms"] != cutoff:
                     raise ValueError("币安行情截止与本轮扫描时点不一致")
                 if capture["errors"]:
                     raise ValueError(f"{len(capture['errors'])} 路 K 线采集失败")
-                analyze(inputs, output, "online")
+                analyze(inputs, output, scope)
             summary = json.loads((output / "summary.json").read_text(encoding="utf-8"))
             if summary["excluded_series"]:
                 raise ValueError(f"{len(summary['excluded_series'])} 个合约的 K 线未通过校验")
@@ -99,11 +101,14 @@ def run(state):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--scope", choices=("online", "crypto"), default="online")
+    scope = parser.parse_args().scope
     state = Path(os.environ.get("BN_STATE_DIR", Path.home() / ".hermes/state/bbn"))
     try:
-        run(state / "alpha-marketwide")
+        run(state / ("crypto-marketwide" if scope == "crypto" else "alpha-marketwide"), scope)
     except (OSError, ValueError) as exc:
-        print(f"Alpha 扫描失败：{exc}", file=sys.stderr)
+        print(f"{scope} 扫描失败：{exc}", file=sys.stderr)
         return 1
     return 0
 

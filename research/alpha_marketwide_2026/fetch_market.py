@@ -1,4 +1,4 @@
-"""One snapshot of the Alpha × active USDT coin perpetual universe at a shared cutoff."""
+"""Capture active USDT crypto perpetuals or an Alpha subset at a shared cutoff."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import gzip
@@ -15,10 +15,11 @@ from urllib.request import Request, urlopen
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "bn_phase_engine"))
-from alpha_universe import ALPHA_URL, parse_tokens, resolve
+from alpha_universe import ALPHA_URL, eligible_coin_perps, parse_tokens, resolve
 
 API = "https://fapi.binance.com/fapi/v1/"
 Q, H = 900000, 3600000
+SCOPES = ("online", "all", "crypto")
 
 
 def scan_cutoff(timestamp):
@@ -45,22 +46,36 @@ def request(url):
         return stream.read()
 
 
+def ticker_fresh(row, server):
+    return row is not None and abs(int(row["closeTime"]) - server) <= 120_000
+
+
 def fetch(folder, *, scope="all", workers=5):
+    if scope not in SCOPES:
+        raise ValueError(f"Unknown scope: {scope}")
     folder.mkdir(parents=True, exist_ok=True)
-    for name, url in (("server", API+"time"), ("alpha", ALPHA_URL), ("official_contracts", API+"exchangeInfo"),
-                      ("official_tickers", API+"ticker/24hr")):
+    sources = [("server", API+"time"), ("official_contracts", API+"exchangeInfo"),
+               ("official_tickers", API+"ticker/24hr")]
+    if scope != "crypto":
+        sources.append(("alpha", ALPHA_URL))
+    for name, url in sources:
         p = folder/(name+".json.gz")
         if not p.exists():
             store(p, request(url))
     server = int(unpack(folder/"server.json.gz")["serverTime"])
-    tickers = unpack(folder/"official_tickers.json.gz")
-    universe, meta = resolve(parse_tokens(unpack(folder/"alpha.json.gz")),
-                             unpack(folder/"official_contracts.json.gz"), server)
-    if scope == "online":
-        universe = {symbol: instrument for symbol, instrument in universe.items()
-                    if alpha_online(instrument)}
-    prices = {r["symbol"]: r for r in tickers}
-    if not universe or any(s not in prices or abs(int(prices[s]["closeTime"])-server)>120000 for s in universe):
+    exchange = unpack(folder/"official_contracts.json.gz")
+    if scope == "crypto":
+        universe = {s["symbol"]: {"perp_onboard_ts": int(s["onboardDate"])}
+                    for s in eligible_coin_perps(exchange, server)}
+        canonical = json.dumps(universe, sort_keys=True, separators=(",", ":")).encode()
+        meta = {"excluded": [], "membership_sha256": hashlib.sha256(canonical).hexdigest()}
+    else:
+        universe, meta = resolve(parse_tokens(unpack(folder/"alpha.json.gz")), exchange, server)
+        if scope == "online":
+            universe = {s: v for s, v in universe.items() if alpha_online(v)}
+    prices = {r["symbol"]: r for r in unpack(folder/"official_tickers.json.gz")}
+    unavailable = sorted(s for s in universe if not ticker_fresh(prices.get(s), server))
+    if not universe or (scope != "crypto" and unavailable):
         raise ValueError("Market tickers missing or out of sync with capture clock")
     cutoff = scan_cutoff(server)
     abort = threading.Event()
@@ -69,6 +84,8 @@ def fetch(folder, *, scope="all", workers=5):
             return symbol, interval, "rate limit"
         step, count = (Q, 499) if interval == "15m" else (H, 199)
         end = cutoff//step*step
+        if scope == "crypto" and universe[symbol]["perp_onboard_ts"] >= end:
+            return symbol, interval, None  # No closed bar yet for this new listing.
         file = folder/f"{symbol}-{interval}.json.gz"
         try:
             if not file.exists():
@@ -101,7 +118,7 @@ def fetch(folder, *, scope="all", workers=5):
             s, i, error = f.result()
             if error: errors.append([s,i,error])
             if n % 100 == 0: print(n, "responses,", len(errors), "unavailable", flush=True)
-    info = {"server_ms": server, "cutoff_ms": cutoff, "matches": universe,
+    info = {"capture_scope": scope, "unavailable_tickers": unavailable, "server_ms": server, "cutoff_ms": cutoff, "matches": universe,
             "excluded": meta["excluded"], "membership_sha256": meta["membership_sha256"],
             "errors": sorted(errors), "sha256": {p.name:hashlib.sha256(p.read_bytes()).hexdigest()
                                                for p in sorted(folder.glob("*.json.gz"))
@@ -114,6 +131,7 @@ def fetch(folder, *, scope="all", workers=5):
 if __name__ == "__main__":
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory",type=Path,help="Separate directory per snapshot; rerunning resumes that snapshot.")
-    parser.add_argument("--scope", choices=("online", "all"), default="all")
+    parser.add_argument("--scope", choices=SCOPES, default="all")
+    parser.add_argument("--workers", type=int, default=5)
     args=parser.parse_args()
-    fetch(args.directory, scope=args.scope)
+    fetch(args.directory, scope=args.scope, workers=args.workers)

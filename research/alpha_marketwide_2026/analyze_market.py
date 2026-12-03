@@ -11,7 +11,7 @@ from pathlib import Path
 from statistics import median
 import sys
 
-from fetch_market import ROOT, Q, H, alpha_online, unpack
+from fetch_market import ROOT, Q, H, SCOPES, alpha_online, ticker_fresh, unpack
 sys.path.insert(0, str(ROOT / "research/alpha_chanlun_prebreak_2026"))
 import study_prebreak as P
 from audit_alerts import assess, first_ten
@@ -59,16 +59,26 @@ def analyze(folder, output, scope):
     cutoff = capture["cutoff_ms"]
     start = cutoff-72*H
     mature = cutoff - (6*H+Q)
-    roster = {s: v for s, v in capture["matches"].items() if scope == "all" or alpha_online(v)}
+    captured = capture.get("capture_scope", "all")
+    supported = ("all", "online") if captured == "all" else (captured,)
+    if scope not in SCOPES or scope not in supported:
+        raise ValueError(f"Scope {scope} is unavailable in a {captured} capture")
+    roster = {s: v for s, v in capture["matches"].items() if scope != "online" or alpha_online(v)}
     quotes, excluded = {}, {}
     frames, candidate_rows, state, eligible = defaultdict(list), [], defaultdict(dict), set()
     outcomes, events = {}, []
     current, all_tickers = {}, {r["symbol"]:r for r in unpack(folder/"official_tickers.json.gz")}
     plan = P.read(P.PLAN)
     for symbol, inst in sorted(roster.items()):
-        ticker = all_tickers[symbol]
-        row = current[symbol] = {"symbol":symbol, "alpha_both_offline_flags_false":alpha_online(inst), "ticker_change_24h_pct":float(ticker["priceChangePercent"]),
-                "ticker_quote_usdt":float(ticker["quoteVolume"]), "ticker_close_ms":int(ticker["closeTime"])}
+        ticker = all_tickers.get(symbol)
+        row = current[symbol] = {"symbol": symbol, "alpha_both_offline_flags_false":
+                                 alpha_online(inst) if scope != "crypto" else None}
+        if ticker_fresh(ticker, capture["server_ms"]):
+            row.update(ticker_change_24h_pct=float(ticker["priceChangePercent"]),
+                       ticker_quote_usdt=float(ticker["quoteVolume"]), ticker_close_ms=int(ticker["closeTime"]))
+        if scope == "crypto" and inst["perp_onboard_ts"] >= cutoff // H * H:
+            row.update(coverage="awaiting_closed_history", eligible=False)
+            continue
         try:
             for interval in ("15m","1h"):
                 if (symbol,interval) in failed: raise ValueError(failed[symbol,interval])
@@ -78,11 +88,18 @@ def analyze(folder, output, scope):
             row["coverage"] = str(e)
             excluded[symbol]=str(e)
             continue
+        if scope == "crypto":
+            # A reused contract symbol can have bars from a previous listing.
+            onboard = inst["perp_onboard_ts"]
+            stream = [bar for bar in stream if bar[0] >= onboard // Q * Q]
+            hours = [bar for bar in hours if bar[0] >= onboard // H * H]
         row["bars_15m"], row["bars_1h"] = len(stream), len(hours)
         times = [b[0] for b in stream]
         hour_starts = [b[0] for b in hours]
         quotes[symbol] = grid = dict(zip(times,stream))
-        listed = max(inst["perp_onboard_ts"], min(int(t["listingTime"]) for t in inst["tokens"]))
+        listed = inst["perp_onboard_ts"]
+        if scope != "crypto":
+            listed = max(listed, min(int(t["listingTime"]) for t in inst["tokens"]))
         after_hit = start
         watermark, hour_cache = None, {}
         for i, bar in enumerate(stream):
@@ -194,14 +211,15 @@ def analyze(folder, output, scope):
         row.setdefault("hour_up_fresh_alert",False if row.get("coverage")=="ok" else None)
         row["short_breakdown_fresh_alert"] = s in current_shorts if row["coverage"] == "ok" else None
     now_peers=state[cutoff]
-    moves=[r["ticker_change_24h_pct"] for r in current.values()]
-    volume=sum(r["ticker_quote_usdt"] for r in current.values())
-    sorted_vol=sorted((r["ticker_quote_usdt"] for r in current.values()),reverse=True)
+    valid_tickers = [r for r in current.values() if "ticker_quote_usdt" in r]
+    moves = [r["ticker_change_24h_pct"] for r in valid_tickers]
+    sorted_vol = sorted((r["ticker_quote_usdt"] for r in valid_tickers), reverse=True)
+    volume = sum(r["ticker_quote_usdt"] for r in valid_tickers)
     summary={"universe_scope":scope,"server_ms":capture["server_ms"],"closed_scan_ms":cutoff,"start_ms":start,
         "roster":len(current),"tickers_24h":sign_counts(moves),"breadth_4h":sign_counts(list(now_peers.values())),
         "latest_coverage":dict(Counter(r.get("coverage") for r in current.values())),
         "latest_eligible":sum(r.get("eligible",False) for r in current.values()),
-        "ticker_quote_usdt":volume,"top10_volume_share":sum(sorted_vol[:10])/volume,
+        "ticker_quote_usdt":volume,"top10_volume_share":sum(sorted_vol[:10])/volume if volume else None,
         "ticker_up_at_least_10pct":sum(v>=10 for v in moves),"ticker_down_at_least_10pct":sum(v<=-10 for v in moves),
         "regimes":regimes,"independent_price_events":len(events),"historical_symbols_with_mature_paths":len({s for s,t in outcomes}),
         "mature_symbol_scans":len(outcomes),"current_hour_strokes":dict(Counter(r["hour_stroke"] for r in current.values() if "hour_stroke" in r)),
@@ -209,7 +227,7 @@ def analyze(folder, output, scope):
         "rules":results,"excluded_series":excluded,
         "short_breakdown":{"current_alerts":len(current_shorts),"replay_alerts":len(short_breakdowns)}}
     assert sum(g["scans"] for g in regimes.values())==len(outcomes)
-    assert summary["tickers_24h"]["n"]==len(roster)
+    assert summary["tickers_24h"]["n"] + len(set(capture.get("unavailable_tickers", ())) & roster.keys()) == len(roster)
     output.mkdir(parents=True,exist_ok=True)
     P.dump(output/"summary.json",summary)
     (output/"replay.json.gz").write_bytes(gzip.compress(json.dumps(
@@ -226,6 +244,6 @@ if __name__=="__main__":
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("directory",type=Path)
     p.add_argument("output",type=Path)
-    p.add_argument("--scope", choices=("online","all"), default="online")
+    p.add_argument("--scope", choices=SCOPES, default="online")
     a=p.parse_args()
     analyze(a.directory,a.output,a.scope)
