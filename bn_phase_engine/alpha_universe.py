@@ -21,6 +21,16 @@ ALIASES = {
     "ALPHA_149": ("1000000MOG", "https://www.binance.com/en/support/announcement/detail/209355888f0042f788899dd1a04a0052"),
     "ALPHA_49": ("1000WHY", "https://www.binance.com/en/support/announcement/detail/3dd2c1e3f5f040ac9f7a94c6597ef842"),
 }
+# Exact conflicting IDs, canonical chain and address, and Binance Futures listing notice ID.
+REVIEWED_PAIRS = {
+    "TAC": ("ALPHA_277", "ALPHA_1129", "56", "0xb305e6954e4e0cd021c06ec355681abc8a00dbd7", "91588d0f0301485385461a3b933c7b1b"),
+    "H": ("ALPHA_245", "ALPHA_990", "1", "0xe76c5b78f93909d34404e9eb4c1f19e7582a5de1", "07bb9af17419439692874d9dba12871f"),
+    "SLX": ("ALPHA_417", "ALPHA_978", "56", "0x02bcc4c181b83a8c0a342bc003389cbecb4bc54d", "4299caec4ca4407cb282707154a97ffe"),
+    "PLAY": ("ALPHA_300", "ALPHA_822", "8453", "0x853a7c99227499dba9db8c3a02aa691afdebf841", "e04f7b90960f4ed1933f54afd013fac7"),
+    "AIA": ("ALPHA_378", "ALPHA_496", "56", "0x53ec33cd4fa46b9eced9ca3f6db626c5ffcd55cc", "4e7c59d4078e4babbc191c80fe6698e7"),
+    "AIO": ("ALPHA_304", "ALPHA_361", "56", "0x81a7da4074b8e0ed51bea40f9dcbdf4d9d4832b4", "ab94bf6e3cc24c98866dff13a981258a"),
+    "ORDER": ("ALPHA_35", "ALPHA_279", "56", "0x4e200fe2f3efb977d5fd9c430a41531fb04d97b8", "f7b86984a0d34f4fbfc3204fa93ae344"),
+}
 TOKEN_FIELDS = ("alphaId", "tokenId", "symbol", "name", "chainId", "contractAddress",
                 "cexCoinName", "listingTime", "offline", "fullyDelisted")
 
@@ -52,7 +62,7 @@ def token_base(token):
     return (cex or token["symbol"]).upper(), "cex_name" if cex else "unique_symbol"
 
 
-def membership(tokens, as_of_ts=None):
+def membership(tokens, as_of_ts=None, *, reviewed_pairs=False):
     """Keep Alpha-offline/graduated tokens; listingCex does not mean futures.
 
     Timestamp filtering uses the current API's listingTime and cannot restore
@@ -83,7 +93,18 @@ def membership(tokens, as_of_ts=None):
                 {t["alphaId"] for t in candidates if t not in explicit}),
                 "reason": "shadowed_by_explicit_cex_mapping"})
             candidates = explicit
-        if len({t["alphaId"] for t in candidates}) > 1:
+        ids = {t["alphaId"] for t in candidates}
+        if reviewed_pairs and base in REVIEWED_PAIRS:
+            old, current, chain, address, notice = REVIEWED_PAIRS[base]
+            if ids == {old, current}:
+                verified = [t for t in candidates if t["alphaId"] == current
+                            and str(t["chainId"]) == chain and t["contractAddress"].lower() == address]
+                if len(verified) == 1 and sum(t["alphaId"] == current for t in candidates) == 1:
+                    unique[base] = [{**verified[0], "match_method": "reviewed_contract_address",
+                                     "notice": notice}]
+                    excluded.append({"base": base, "alpha_ids": [old], "reason": "reviewed_ticker_collision"})
+                    continue
+        if len(ids) > 1:
             excluded.append({"base": base, "alpha_ids": sorted({t["alphaId"] for t in candidates}),
                              "reason": "ambiguous_ticker"})
         else:
@@ -98,15 +119,15 @@ def eligible_coin_perps(exchange_info, as_of_ts=None):
             and (as_of_ts is None or int(s.get("onboardDate") or 0) <= as_of_ts)]
 
 
-def resolve(tokens, exchange_info, as_of_ts=None):
-    groups, excluded = membership(tokens, as_of_ts)
+def resolve(tokens, exchange_info, as_of_ts=None, *, reviewed_pairs=False):
+    groups, excluded = membership(tokens, as_of_ts, reviewed_pairs=reviewed_pairs)
     matches = {}
     for spec in eligible_coin_perps(exchange_info, as_of_ts):
         candidates = groups.get(str(spec.get("baseAsset") or "").upper())
         if candidates:
             matches[spec["symbol"]] = {"tokens": candidates, "perp_onboard_ts": spec.get("onboardDate")}
     canonical = json.dumps(tokens, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()
-    meta = {"revision": REVISION, "source": ALPHA_URL, "resolved_ts": int(time.time()*1000),
+    meta = {"revision": "alpha_perps_reviewed_pairs_v1" if reviewed_pairs else REVISION, "source": ALPHA_URL, "resolved_ts": int(time.time()*1000),
             "as_of_ts": as_of_ts, "token_count": len(tokens),
             "membership_sha256": hashlib.sha256(canonical).hexdigest(),
             "matched_perps": len(matches), "excluded": excluded,

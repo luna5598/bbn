@@ -14,8 +14,8 @@ import time
 from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "research/alpha_marketwide_2026"))
-from fetch_market import H, Q, fetch, scan_cutoff, unpack
-from analyze_market import analyze, bars, closed_activity
+from fetch_market import H, Q, fetch, parse_bars, scan_cutoff, unpack
+from analyze_market import analyze, closed_activity
 
 
 def configure_proxy():
@@ -47,8 +47,9 @@ def render_alerts(summary, replay, inputs):
                 continue
             symbol, period = alert["symbol"], alert["impulse_period"]
             interval = Q if period == "15m" else H
-            candles = bars(inputs / f"{symbol}-{period}.json.gz", interval, cutoff // interval * interval)
-            features = closed_activity(candles[-25:], interval, cutoff, period)
+            raw = unpack(inputs / f"{symbol}-{period}.json.gz")
+            candles = parse_bars(raw[-25:], interval, cutoff // interval * interval, minimum=25)
+            features = closed_activity(candles, interval, cutoff, period)
             change = features[f"price_change_{period}"]
             volume = features[f"volume_ratio_{period}"]
             close = features[f"price_close_{period}"]
@@ -67,6 +68,13 @@ def render_alerts(summary, replay, inputs):
     return "\n".join([header, *lines])
 
 
+def emit_pending(directory):
+    pending = directory / "pending.txt"
+    if pending.is_file():
+        print(pending.read_text(encoding="utf-8"), flush=True)
+        pending.unlink()
+
+
 def run(state, scope="online"):
     state.mkdir(parents=True, exist_ok=True)
     with (state / "scan.lock").open("a", encoding="utf-8") as lock:
@@ -77,6 +85,7 @@ def run(state, scope="online"):
         cutoff = scan_cutoff(time.time_ns() // 1_000_000)
         destination = state / str(cutoff)
         if destination.exists():
+            emit_pending(destination)
             return
         configure_proxy()
         with TemporaryDirectory(prefix=".scan-", dir=state) as directory:
@@ -95,9 +104,10 @@ def run(state, scope="online"):
             if scan_cutoff(time.time_ns() // 1_000_000) != cutoff:
                 raise ValueError("扫描已超过本轮时点")
             message = render_alerts(summary, unpack(output / "replay.json.gz"), inputs)
+            if message:
+                (output / "pending.txt").write_text(message, encoding="utf-8")
             output.rename(destination)
-        if message:
-            print(message, flush=True)
+        emit_pending(destination)
 
 
 def main():

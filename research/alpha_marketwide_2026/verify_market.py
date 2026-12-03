@@ -1,6 +1,6 @@
 """Reconcile roster, market breadth, event counts and accepted trades to raw inputs."""
 from argparse import ArgumentParser
-from collections import Counter
+from collections import defaultdict
 import csv
 import json
 from pathlib import Path
@@ -10,17 +10,23 @@ from analyze_market import sign_counts
 
 
 def verify(folder, output, scopes=None):
+    if not __debug__:
+        raise RuntimeError("Verification requires assertions; run Python without -O")
     meta = json.loads((folder / "capture.json").read_text())
     exchange = unpack(folder / "official_contracts.json.gz")
     capture_scope = meta.get("capture_scope", "all")
+    direct = (output/"summary.json").is_file()
+    if scopes is None and direct:
+        scopes = (json.loads((output/"summary.json").read_text())["universe_scope"],)
     if scopes is None:
         scopes = ("online", "all") if capture_scope == "all" else (capture_scope,)
     specs = {}
     if any(scope != "crypto" for scope in scopes):
-        specs, _ = resolve(parse_tokens(unpack(folder / "alpha.json.gz")), exchange, meta["server_ms"])
+        specs, _ = resolve(parse_tokens(unpack(folder / "alpha.json.gz")), exchange, meta["server_ms"],
+                           reviewed_pairs=meta.get("reviewed_alpha_pairs", False))
     tickers = {r["symbol"]:r for r in unpack(folder/"official_tickers.json.gz")}
     for scope in scopes:
-        directory = output/scope
+        directory = output if direct else output/scope
         with (directory/"market.csv").open(encoding="utf-8-sig") as f:
             rows = {r["symbol"]:r for r in csv.DictReader(f)}
         if scope == "crypto":
@@ -38,14 +44,33 @@ def verify(folder, output, scopes=None):
         assert fresh == {s for s, row in rows.items() if row.get("ticker_change_24h_pct")}
         assert summary["tickers_24h"] == sign_counts([float(tickers[s]["priceChangePercent"]) for s in fresh])
         cutoff = meta["cutoff_ms"]
+        assert summary["closed_scan_ms"] == cutoff and summary["server_ms"] == meta["server_ms"]
+        detail = unpack(directory/"replay.json.gz")
+        paths = defaultdict(list)
+        for event in detail["events"]:
+            paths[event["symbol"]].append(event)
+        for arm in detail["rules"].values():
+            for label in arm["mature_alert_labels"]:
+                paths[label["symbol"]].append(label)
+        assert paths.keys() <= expected
         changes = []
         for symbol, data in rows.items():
-            if not data.get("change_4h_pct"): continue
-            candles = unpack(folder/(symbol+"-15m.json.gz"))
-            prices = {int(r[0])+Q:float(r[4]) for r in candles}
-            changes.append(100*(prices[cutoff]/prices[cutoff-4*H]-1))
+            if not data.get("change_4h_pct") and symbol not in paths:
+                continue
+            candles = {int(r[0]): r for r in unpack(folder/(symbol+"-15m.json.gz"))}
+            if data.get("change_4h_pct"):
+                changes.append(100*(float(candles[cutoff-Q][4])/float(candles[cutoff-4*H-Q][4])-1))
+            for label in paths.get(symbol, []):
+                entry = label["reference_ts"]
+                opening = float(candles[entry][1])
+                assert label["reference_open"] == opening and entry + 6*H <= cutoff
+                if "signal_ts" in label:
+                    assert label["signal_ts"] + Q == entry
+                first = next((t for t in range(entry, entry+6*H, Q)
+                              if 100*(float(candles[t][2])/opening-1) >= 10), None)
+                target = label["first_ten_bar"] if "signal_ts" in label else label["first_hit_bar"]
+                assert first == target, (symbol, entry, first)
         assert sign_counts(changes) == summary["breadth_4h"]
-        detail = unpack(directory/"replay.json.gz")
         assert len(detail["events"]) == summary["independent_price_events"]
         if "short_breakdown_alerts" in detail:
             alerts = detail["short_breakdown_alerts"]

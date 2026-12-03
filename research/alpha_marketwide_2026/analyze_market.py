@@ -6,12 +6,11 @@ import csv
 import gzip
 import hashlib
 import json
-from math import isfinite
 from pathlib import Path
 from statistics import median
 import sys
 
-from fetch_market import ROOT, Q, H, SCOPES, alpha_online, ticker_fresh, unpack
+from fetch_market import ROOT, Q, H, REPLAY_HOURS, SCOPES, alpha_online, parse_bars, ticker_fresh, unpack
 sys.path.insert(0, str(ROOT / "research/alpha_chanlun_prebreak_2026"))
 import study_prebreak as P
 from audit_alerts import assess, first_ten
@@ -22,20 +21,8 @@ from alpha_execution_replay import ranked_episode_selection
 LIQUID = 5_000_000
 
 
-def bars(path, step, end):
-    data = []
-    for r in unpack(path):
-        t, closing = int(r[0]), int(r[6])
-        o, high, low, c, quote, buy = map(float, (r[1], r[2], r[3], r[4], r[7], r[10]))
-        if (not all(map(isfinite,(o,high,low,c,quote,buy))) or not 0 < low <= min(o,c) <= max(o,c) <= high
-                or not 0 <= buy <= quote or t % step or closing != t+step-1 or closing >= end):
-            raise ValueError("invalid OHLC, volume or close time")
-        data.append([t,o,high,low,c,0,closing,quote,0,0,buy])
-    if not data or data[-1][0]+step != end:
-        raise ValueError("missing final bar")
-    if any(b[0] != a[0]+step for a,b in zip(data,data[1:])):
-        raise ValueError("non-contiguous time grid")
-    return data
+def bars(path, step, end, *, onboard=0):
+    return parse_bars(unpack(path), step, end, onboard=onboard)
 
 
 def sign_counts(values):
@@ -57,7 +44,7 @@ def analyze(folder, output, scope):
             raise ValueError("Snapshot file changed: "+name)
     failed = {(r[0],r[1]):r[2] for r in capture["errors"]}
     cutoff = capture["cutoff_ms"]
-    start = cutoff-72*H
+    start = cutoff-REPLAY_HOURS*H
     mature = cutoff - (6*H+Q)
     captured = capture.get("capture_scope", "all")
     supported = ("all", "online") if captured == "all" else (captured,)
@@ -76,23 +63,20 @@ def analyze(folder, output, scope):
         if ticker_fresh(ticker, capture["server_ms"]):
             row.update(ticker_change_24h_pct=float(ticker["priceChangePercent"]),
                        ticker_quote_usdt=float(ticker["quoteVolume"]), ticker_close_ms=int(ticker["closeTime"]))
-        if scope == "crypto" and inst["perp_onboard_ts"] >= cutoff // H * H:
+        onboard = inst["perp_onboard_ts"]
+        if onboard >= cutoff // H * H:
             row.update(coverage="awaiting_closed_history", eligible=False)
             continue
         try:
             for interval in ("15m","1h"):
                 if (symbol,interval) in failed: raise ValueError(failed[symbol,interval])
-            stream = bars(folder/(symbol+"-15m.json.gz"),Q,cutoff)
-            hours = bars(folder/(symbol+"-1h.json.gz"),H,cutoff//H*H)
-        except (OSError,ValueError) as e:
+            stream = bars(folder/(symbol+"-15m.json.gz"),Q,cutoff,onboard=onboard)
+            hours = bars(folder/(symbol+"-1h.json.gz"),H,cutoff//H*H,onboard=onboard)
+        except (OSError,EOFError,ValueError) as e:
             row["coverage"] = str(e)
+            row["eligible"] = False
             excluded[symbol]=str(e)
             continue
-        if scope == "crypto":
-            # A reused contract symbol can have bars from a previous listing.
-            onboard = inst["perp_onboard_ts"]
-            stream = [bar for bar in stream if bar[0] >= onboard // Q * Q]
-            hours = [bar for bar in hours if bar[0] >= onboard // H * H]
         row["bars_15m"], row["bars_1h"] = len(stream), len(hours)
         times = [b[0] for b in stream]
         hour_starts = [b[0] for b in hours]
@@ -113,7 +97,8 @@ def analyze(folder, output, scope):
                 row["hour_stroke"] = P.hourly_direction(hours,hour_starts,ts,hour_cache,plan)
                 point=P.classify_chanlun_standard(stream[max(0,i-198):i+1],P.TH,interval_ms=Q,as_of_ts=ts)
                 row["chanlun_15m"] = point.signal
-            if i < 99: continue
+            hright=bisect_right(hour_starts,ts//H*H-H)
+            if i < 99 or hright < 25: continue
             volume = sum(b[7] for b in stream[i-95:i+1])
             allowed = P.historical_identity(symbol,ts)["allowed"]
             if ts == cutoff:
@@ -124,8 +109,6 @@ def analyze(folder, output, scope):
             high=max(b[2] for b in stream[i-99:i-3])
             atr=P.quarter_atr(stream,times,ts)
             watermark, candidate, _=P.observe_point(point,ts,bar[4],high,atr,watermark,plan)
-            hright=bisect_right(hour_starts,ts//H*H-H)
-            if hright<25: continue
             feat=closed_activity(hours[hright-25:hright],H,ts,"1h")
             feat.update(closed_activity(stream[i-24:i+1],Q,ts,"15m"))
             change=100*(bar[4]/stream[i-96][4]-1)
@@ -227,7 +210,7 @@ def analyze(folder, output, scope):
         "rules":results,"excluded_series":excluded,
         "short_breakdown":{"current_alerts":len(current_shorts),"replay_alerts":len(short_breakdowns)}}
     assert sum(g["scans"] for g in regimes.values())==len(outcomes)
-    assert summary["tickers_24h"]["n"] + len(set(capture.get("unavailable_tickers", ())) & roster.keys()) == len(roster)
+    assert summary["tickers_24h"]["n"] == sum(ticker_fresh(all_tickers.get(s), capture["server_ms"]) for s in roster)
     output.mkdir(parents=True,exist_ok=True)
     P.dump(output/"summary.json",summary)
     (output/"replay.json.gz").write_bytes(gzip.compress(json.dumps(
