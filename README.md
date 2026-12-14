@@ -86,3 +86,9 @@ python3 research/alpha_marketwide_2026/compare_scopes.py "$run/input" "$run/outp
 
 `flow_study.py` 复用提前预警，对比主动买盘趋势、持仓量变化和历史突破次数，区分未确认、确认后失效与交易亏损。
 另设混合波动率止损和止盈对照。详见[判断规则、数据口径和复验结果](research/alpha_marketwide_2026/FLOW_STUDY.md)。
+
+### Alpha 固定 2.5R 止盈与入场概率
+
+`rr_signals.py` 用两种止损对比六类多空信号，分开统计止盈、止损和 6 小时到期。
+`rr_probability.py` 只用上一段 90 天的数据筛选下一段。见[运行方法、逐段结果与样本限制](research/alpha_marketwide_2026/RR_SIGNALS.md)。
+这两项研究不接入实时提醒或下单。
