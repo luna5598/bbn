@@ -1,6 +1,6 @@
 """Point-in-time inputs for the Alpha entry validation. No private endpoints."""
 from bisect import bisect_right
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import csv
 from datetime import datetime, timezone
 import hashlib
@@ -20,7 +20,7 @@ METRICS = "https://data.binance.vision/data/futures/um/daily/metrics"
 
 
 def oi_days(events):
-    """Request only the UTC dates needed by the two new entry rules."""
+    """Request only the UTC dates needed by the two lagged OI observations."""
     return {(e["symbol"], datetime.fromtimestamp(ts/1000, timezone.utc).date().isoformat())
             for e in events for ts in (e["decision_ts"]-FIVE, e["decision_ts"]-FIVE-H)}
 
@@ -32,7 +32,11 @@ def validate_day(raw, symbol, day):
             raise ValueError("Expected a single metrics CSV")
         rows = csv.DictReader(io.StringIO(archive.read(archive.namelist()[0]).decode("utf-8-sig")))
         for row in rows:
-            dt = datetime.strptime(row["create_time"], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+            stamp = row["create_time"]
+            dt = datetime.fromisoformat(stamp)
+            if len(stamp) != 19 or dt.isoformat(sep=" ") != stamp:
+                raise ValueError(f"Unexpected metrics timestamp for {symbol} {day}")
+            dt = dt.replace(tzinfo=timezone.utc)
             t = int(dt.timestamp() * 1000)
             if row["symbol"] != symbol or dt.date().isoformat() != day or t % FIVE:
                 raise ValueError(f"Unexpected metrics identity or time for {symbol} {day}")
@@ -85,15 +89,27 @@ def load_oi(folder, events, fetch, workers):
     if fetch:
         folder.mkdir(exist_ok=True, parents=True)
     data, hashes = {}, {}
+    # Keep at most one batch in flight. On a rate-limit response, leave all
+    # unscheduled dates untouched so the caller can resume with the same cache.
+    remaining = iter(sorted(oi_days(events)))
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        jobs = [pool.submit(metrics_day, folder, s, day, fetch) for s, day in sorted(oi_days(events))]
-        for job in jobs:
-            symbol, name, digest, series = job.result()
-            data.setdefault(symbol, {}).update(series)
-            hashes[name] = digest
+        pending = set()
+        while True:
+            while len(pending) < workers:
+                pair = next(remaining, None)
+                if pair is None:
+                    break
+                pending.add(pool.submit(metrics_day, folder, *pair, fetch))
+            if not pending:
+                break
+            done, pending = wait(pending, return_when=FIRST_COMPLETED)
+            for job in done:
+                symbol, name, digest, series = job.result()
+                data.setdefault(symbol, {}).update(series)
+                hashes[name] = digest
     if events and not any(hashes.values()):
         raise ValueError("No open interest files. Download the metrics cache first.")
-    return data, hashes
+    return data, dict(sorted(hashes.items()))
 
 
 def change_oi(series, decision):

@@ -81,3 +81,8 @@ python3 research/alpha_marketwide_2026/compare_scopes.py "$run/input" "$run/outp
 `early_signals.py` 按 5 分钟收盘回放突破前量价异动和涨后主动买盘转弱。它记录没有得到后续确认的预警，
 比较提前与等待的独立账户，并核对按 Alpha 上涨占比切换方向的结果。
 见[预警条件、复验命令和结果](research/alpha_marketwide_2026/EARLY_SIGNALS.md)。仅离线研究，不更改实时信号。
+
+### Alpha 假突破与资金行为
+
+`flow_study.py` 复用提前预警，对比主动买盘趋势、持仓量变化和历史突破次数，区分未确认、确认后失效与交易亏损。
+另设混合波动率止损和止盈对照。详见[判断规则、数据口径和复验结果](research/alpha_marketwide_2026/FLOW_STUDY.md)。
