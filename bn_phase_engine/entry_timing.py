@@ -91,6 +91,10 @@ def execute(row, five, atr, asof):
     boundary = identity.get("next_announced_boundary")
     if not identity["allowed"] or (boundary and boundary["settlement_ts"] < end):
         return None, "identity_blocked"
+    # A zero-turnover candle can carry a stale close as its open. Check this
+    # only when scoring the fill, never when selecting or confirming signals.
+    if five[entry][7] == 0:
+        return None, "no_entry_volume"
     path = [five[t] for t in range(entry, end, FIVE)]
     result = simulate_next_open(entry, path, row["side"], 2 * atr, trail_distance=3 * atr,
                                 horizon_candles=len(path), as_of_ts=asof, step_ms=FIVE)

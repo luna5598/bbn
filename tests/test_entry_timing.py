@@ -12,6 +12,7 @@ from urllib.parse import parse_qs, urlparse
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "research/alpha_marketwide_2026"))
 import fetch_market as market
+import compare_scopes as paired
 from analyze_market import analyze
 import replay_entries as replay
 from entry_timing import FIVE, Q, H, confirmations, execute, structural_side
@@ -36,6 +37,34 @@ def decisions(rows, side="多", asof=None):
 
 
 class EntryTimingTests(unittest.TestCase):
+    def test_paired_continuation_matches_the_same_signal_and_reports_concentration(self):
+        def trade(symbol, ts, result):
+            return dict(symbol=symbol, side="空", signal_ts=ts, R=result)
+        direct = [trade("A", T, -1), trade("B", T, 1), trade("C", T, -1)]
+        delayed = [trade("A", T, 2), trade("B", T, 1+1e-15), trade("C", T+Q, 5)]
+        data = {name+"_空": {"all": {"base": rows}}
+                for name, rows in (("direct_0", direct), ("continuation_15", delayed))}
+        stats = paired.paired_continuation(data, "空")
+        self.assertEqual((stats["pairs"], stats["improved"], stats["tied"]), (2, 1, 1))
+        self.assertEqual(stats["top_delta_symbol"], "A")
+        self.assertEqual(stats["mean_delta_ex_top_R"], 0)
+        delayed.clear()
+        self.assertIsNone(paired.paired_continuation(data, "空")["mean_delta_R"])
+
+    def test_kline_weight_is_shared_expires_and_respects_abort(self):
+        import threading
+        abort = threading.Event()
+        budget = market.KlineBudget(limit=9)
+        with patch.object(market.time, "monotonic", side_effect=[0, 1, 2, 3, 60]):
+            for size in (499, 271, 866):
+                self.assertTrue(budget.acquire(size, abort))
+            self.assertEqual(budget.used, 9)
+            with patch.object(abort, "wait", side_effect=lambda _: abort.set()):
+                self.assertFalse(budget.acquire(499, abort))
+            abort.clear()
+            self.assertTrue(budget.acquire(499, abort))
+            self.assertEqual(budget.used, 9)
+
     def test_retest_requires_contraction_and_separate_confirmation(self):
         touch = candle(T, h=102, c=101)
         advance = candle(T + FIVE, o=101, h=104, low=101, c=103)
@@ -96,6 +125,12 @@ class EntryTimingTests(unittest.TestCase):
             self.assertLess(event["execution"]["gross_return"], 0)
             event, _ = execute(row, grid, 2, end)
             self.assertEqual(event["execution"]["exit_ts_max"], end)
+
+    def test_empty_entry_bar_does_not_fill_at_a_carried_forward_price(self):
+        end = T + FIVE + 6*H
+        row = dict(source(), decision_ts=T, order=0)
+        grid = {t: candle(t, quote=0 if t == T+FIVE else 50_000) for t in range(T+FIVE, end, FIVE)}
+        self.assertEqual(execute(row, grid, 1, end), (None, "no_entry_volume"))
 
     def test_context_visibility_and_missing_values(self):
         records = [dict(observed_ms=T-Q, available_ms=T), dict(observed_ms=T, available_ms=T+1)]
@@ -293,6 +328,53 @@ class CaptureTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "token-list"):
                 market.fetch(self.folder, entry_timing=True)
         self.assertFalse(any("klines?" in url for url in self.calls))
+
+    def test_shared_snapshot_independent_ranks_and_coverage(self):
+        def mixed(url):
+            data = json.loads(self.respond(url))
+            if url.endswith("/exchangeInfo"):
+                for name in ("Z1", "Z2", "Z3", "Z4", "LOW"):
+                    data["symbols"].append(dict(data["symbols"][0], symbol=name+"USDT", baseAsset=name))
+            elif "symbol=LOWUSDT" in url:
+                for row in data:
+                    row[7], row[10] = 10, 5
+            return json.dumps(data).encode()
+
+        with patch.object(market, "request", side_effect=mixed), redirect_stdout(StringIO()):
+            paired.capture_pair(self.folder, workers=2)
+        self.assertEqual(sum("klines?" in url for url in self.calls), 6*3)
+        self.assertEqual(sum(url.endswith("/time") for url in self.calls), 1)
+        self.assertEqual(sum(url.endswith("/token/list") for url in self.calls), 1)
+        self.calls.clear()
+        paired.capture_pair(self.folder, workers=1)
+        report = paired.compare_scopes(self.folder, self.output)
+        self.assertFalse(self.calls)
+        self.assertEqual((report["online"], report["crypto"]), (1, 6))
+        self.assertEqual(report["alpha_only_breakouts"], [(SYMBOL, self.shock, "空")])
+        self.assertEqual(report["shared_breakouts"], 0)
+        self.assertEqual(report["scopes"]["crypto"]["latest"], {"eligible": 5, "low_volume": 1})
+        self.assertEqual(report["scopes"]["online"]["ever_eligible"], 1)
+        summary = json.loads((self.output / "online/entry_summary.json").read_text())
+        self.assertEqual(summary["coverage"]["symbols"][SYMBOL]["eligible_quarters"], 289)
+
+    def test_pair_rejects_mixed_times_missing_members_and_changed_bars(self):
+        with redirect_stdout(StringIO()):
+            paired.capture_pair(self.folder, workers=1)
+        path = self.folder / "crypto/capture.json"
+        original = json.loads(path.read_text())
+        for field, value, message in [("server_ms", self.server+1, "clocks"),
+                                      ("matches", {}, "Roster"),
+                                      ("sha256", {}, "shared input")]:
+            path.write_text(json.dumps({**original, field: value}))
+            with self.assertRaisesRegex(ValueError, message):
+                paired.validate_pair(self.folder)
+        path.write_text(json.dumps(original))
+        changed = path.parent / f"{SYMBOL}-5m.json.gz"
+        changed.unlink()
+        changed.write_bytes(b"changed")
+        with self.assertRaisesRegex(ValueError, "Different shared input"):
+            paired.capture_pair(self.folder, workers=1)
+        self.assertEqual(changed.read_bytes(), b"changed")
 
     def test_point_in_time_roster_excludes_future_stale_and_reused_names(self):
         import alpha_roster

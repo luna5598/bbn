@@ -49,3 +49,17 @@ python3 research/alpha_marketwide_2026/replay_entries.py "$run/input" "$run/outp
 结果见 `entry_summary.json` 和
 `entries.json.gz`。详见[入场规则、历史数据与复验说明](research/alpha_marketwide_2026/ENTRY_TIMING.md)。
 离线测试运行 `python3 -m unittest discover -s tests -v`。
+
+### 对照 Alpha 与全市场
+
+要核对实际合约数量和全市场排名对 Alpha 入场机会的影响，可单独运行下列命令。
+它先采集在线 Alpha，再补齐其他加密 USDT 永续，两组使用同一批已收盘行情，各自排名和记账。
+
+```bash
+mkdir -p runs
+run=$(mktemp -d runs/pools.XXXXXX)
+python3 research/alpha_marketwide_2026/compare_scopes.py "$run/input" "$run/output"
+```
+
+查看 `$run/output/scope_comparison.json` 及 `online`、`crypto` 下的入场报告。
+完整采集后加 `--offline` 可离线复验。全市场包含在线 Alpha，两组数字不能相加。

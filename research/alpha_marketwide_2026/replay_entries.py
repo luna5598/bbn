@@ -92,17 +92,22 @@ def read_history(folder, start):
     return dict(capture_scope="fixed_panel", matches=list(market), cutoff_ms=end, timing_asof_ms=end), market
 
 
-def candidates(market, start, cutoff, period_filter="both", alpha=None):
+def candidates(market, start, cutoff, period_filter="both", alpha=None, coverage=None):
     """Rank the full roster before any route, outcome or diagnostic filter."""
     impulses, structures, returns = defaultdict(list), defaultdict(list), defaultdict(dict)
     for symbol, (listed, quarters, hours, _) in market.items():
+        stats = coverage[symbol] if coverage is not None else None
         hour_starts = [b[0] for b in hours]
         strokes, seen = {}, {}
         for i, bar in enumerate(quarters):
             ts = bar[0] + Q
             if ts > cutoff:
                 break
-            if ts < listed or i < 16 or not P.historical_identity(symbol, ts)["allowed"]:
+            if ts < listed or i < 16:
+                continue
+            if not P.historical_identity(symbol, ts)["allowed"]:
+                if stats is not None and ts == cutoff:
+                    stats["latest"] = "identity_guard"
                 continue
             identity = alpha.at(ts).get(symbol) if alpha else None
             if alpha and (not identity or ts - identity[1] < 25 * H):
@@ -113,8 +118,12 @@ def candidates(market, start, cutoff, period_filter="both", alpha=None):
             if i < 99 or right < 25:
                 continue
             quote = sum(b[7] for b in quarters[i - 95:i + 1])
+            if stats is not None and ts == cutoff:
+                stats.update(latest="eligible" if quote >= LIQUID else "low_volume", quote_24h=quote)
             if quote < LIQUID:
                 continue
+            if stats is not None and ts >= start:
+                stats["eligible_quarters"] += 1
             quarter = closed_activity(quarters[i - 24:i + 1], Q, ts, "15m")
             # A closed hour gets exactly one opportunity, at the top of the hour.
             feat = {} if period_filter == "1h" else quarter.copy()
@@ -206,8 +215,8 @@ def passes(row, factor):
     return None if value is None else predicate(value)
 
 
-def observations(market, grids, start, cutoff, asof, context, period_filter="both", alpha=None):
-    for source in candidates(market, start, cutoff, period_filter, alpha):
+def observations(market, grids, start, cutoff, asof, context, period_filter="both", alpha=None, coverage=None):
+    for source in candidates(market, start, cutoff, period_filter, alpha, coverage):
         s, ts = source["symbol"], source["signal_ts"]
         if "point" in source:
             decisions = [{**source, "route": "chanlun", "wait_min": 0, "status": "confirmed",
@@ -326,7 +335,10 @@ def replay(folder, output, *, factor=None, context_path=None, split_ms=None, per
             raise ValueError("Split must be a quarter boundary with two complete evaluation windows")
         windows = {"before": (start, split_ms), "holdout": (split_ms, asof)}
     rows, events = [], []
-    for row, event in observations(market, grids, start, cutoff, asof, context, period_filter, alpha):
+    eligibility = None
+    if history_start_ms is None:
+        eligibility = {s: dict(latest="short_history", eligible_quarters=0) for s in capture["matches"]}
+    for row, event in observations(market, grids, start, cutoff, asof, context, period_filter, alpha, eligibility):
         rows.append(row)
         if event is not None:
             events.append(event)
@@ -339,6 +351,11 @@ def replay(folder, output, *, factor=None, context_path=None, split_ms=None, per
                    funding_in_pnl=False, followup_ms=FOLLOWUP, windows={})
     summary["membership_basis"] = ("asof_snapshots" if alpha else
                                    "fixed_panel" if fixed_panel else "current_snapshot")
+    if eligibility is not None:
+        summary["coverage"] = dict(cutoff_ms=cutoff, min_quote_24h=LIQUID,
+                                   latest=dict(Counter(r["latest"] for r in eligibility.values())),
+                                   ever_eligible=sum(r["eligible_quarters"] > 0 for r in eligibility.values()),
+                                   symbols=eligibility)
     if alpha:
         summary["alpha_history"] = dict(sha256=alpha.sha256, snapshots=len(alpha.times),
                                         quarters=len(coverage), covered_quarters=sum(bool(n) for n in coverage),

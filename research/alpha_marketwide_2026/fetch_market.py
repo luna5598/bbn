@@ -1,5 +1,6 @@
 """Capture active USDT crypto perpetuals or an Alpha subset at a shared cutoff."""
 import argparse
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import fcntl
 import gzip
@@ -24,6 +25,34 @@ FIVE, Q, H = 300000, 900000, 3600000
 REPLAY_HOURS = 72
 HOUR_HISTORY = 199
 SCOPES = ("online", "all", "crypto")
+
+
+class KlineBudget:
+    """Share one rolling request-weight budget across workers and both scopes."""
+
+    def __init__(self, limit=1500):
+        self.limit = limit
+        self.recent = deque()
+        self.lock = threading.Lock()
+        self.used = 0
+
+    def acquire(self, count, abort):
+        # Binance USD-M /fapi/v1/klines weights depend on the requested limit.
+        weight = 1 if count < 100 else 2 if count < 500 else 5 if count <= 1000 else 10
+        if weight > self.limit:
+            raise ValueError("Kline weight exceeds the minute budget")
+        while not abort.is_set():
+            with self.lock:
+                now = time.monotonic()
+                while self.recent and self.recent[0][0] <= now - 60:
+                    self.used -= self.recent.popleft()[1]
+                if self.used + weight <= self.limit:
+                    self.recent.append((now, weight))
+                    self.used += weight
+                    return True
+                delay = self.recent[0][0] + 60 - now
+            abort.wait(max(0.01, delay))
+        return False
 
 
 def scan_cutoff(timestamp):
@@ -87,18 +116,50 @@ def parse_bars(rows, step, end, *, onboard=0, minimum=1):
     return data
 
 
-def fetch(folder, *, scope=None, workers=5, entry_timing=False):
+def fetch(folder, *, scope=None, workers=5, entry_timing=False, budget=None, seed_online=None):
     if scope is None:
         scope = "online" if entry_timing else "all"
     if scope not in SCOPES or workers < 1:
         raise ValueError("Invalid capture scope or worker count")
+    if seed_online is not None and (scope != "crypto" or not entry_timing):
+        raise ValueError("Can only share Alpha inputs with a crypto timing capture")
     folder.mkdir(parents=True, exist_ok=True)
     with (folder/"capture.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        return _fetch(folder, scope, workers, entry_timing)
+        if seed_online is not None:
+            share_online(seed_online, folder)
+        if entry_timing and budget is None:
+            budget = KlineBudget()
+        return _fetch(folder, scope, workers, entry_timing, budget)
 
 
-def _fetch(folder, scope, workers, entry_timing):
+def share_online(source, target):
+    """Seed a sibling capture without changing any already frozen files."""
+    original = json.loads((source / "capture.json").read_text())
+    if original.get("capture_scope") != "online" or "timing_asof_ms" not in original or original["errors"]:
+        raise ValueError("Need a complete online timing capture")
+    shared = {k: v for k, v in original["sha256"].items() if k != "alpha.json.gz"}
+    required = {"official_contracts.json.gz", "server.json.gz", "official_tickers.json.gz"}
+    if not required <= shared.keys():
+        raise ValueError("Missing shared market inputs")
+    frozen = (target / "capture.json").exists()
+    for name, digest in shared.items():
+        if Path(name).name != name or not name.endswith(".json.gz"):
+            raise ValueError("Invalid capture filename")
+        src, dst = source / name, target / name
+        if hashlib.sha256(src.read_bytes()).hexdigest() != digest:
+            raise ValueError("Changed Alpha input: " + name)
+        if dst.exists():
+            if hashlib.sha256(dst.read_bytes()).hexdigest() != digest:
+                raise ValueError("Different shared input: " + name)
+        elif frozen:
+            raise ValueError("Missing shared input: " + name)
+    for name in shared:
+        if not (target / name).exists():
+            os.link(source / name, target / name)
+
+
+def _fetch(folder, scope, workers, entry_timing, budget):
     manifest = folder/"capture.json"
     previous = json.loads(manifest.read_text()) if manifest.exists() else None
     if previous and previous.get("capture_scope", scope) != scope:
@@ -166,6 +227,8 @@ def _fetch(folder, scope, workers, entry_timing):
                 pass  # A retry may replace a damaged file only with validated closed bars.
         query = urlencode(dict(symbol=symbol, interval=interval, endTime=end-1, limit=count))
         for attempt in range(2):
+            if budget and not budget.acquire(count, abort):
+                return symbol, interval, "rate limit"
             try:
                 raw = request(API+"klines?"+query)
                 parse_bars(json.loads(raw), step, end, onboard=onboard, minimum=minimum)
