@@ -98,3 +98,6 @@ python3 research/alpha_marketwide_2026/compare_scopes.py "$run/input" "$run/outp
 
 `rr_timing.py` 在同一批 Alpha 信号上独立回放确认后立即与等待 5 分钟的成交，对照三种止损及市场方向。
 见[360 天入场时机复验和逐笔配对方法](research/alpha_marketwide_2026/RR_TIMING.md)。
+
+`first_move.py` 用 1 分钟线对照预警、价格确认和延迟成交，统计前 15 分钟的有利波动，并回放保本及逐级跟踪止损。
+见[先手、保本和动态退出](research/alpha_marketwide_2026/FIRST_MOVE.md)。仅用于离线研究。

@@ -16,7 +16,7 @@ import urllib.request
 import zipfile
 
 BASE = "https://data.binance.vision/data/futures/um/monthly/klines"
-INTERVALS = {"5m": 300000, "15m": 900000, "1h": 3600000}
+INTERVALS = {"1m": 60000, "5m": 300000, "15m": 900000, "1h": 3600000}
 
 
 def fetch_monthly(cache, symbols, months, interval="15m", workers=12):
@@ -73,8 +73,8 @@ def fetch_monthly(cache, symbols, months, interval="15m", workers=12):
     return records
 
 
-def load_month(cache, record):
-    """Return validated Binance-shaped bars; retain gaps, reject conflicts."""
+def load_month(cache, record, *, needed=None):
+    """Validate archive hash and requested bars. Optional needed contains millisecond open times."""
     if record["status"]!="ok":
         return []
     path=Path(cache)/record["file"];raw=path.read_bytes()
@@ -90,6 +90,8 @@ def load_month(cache, record):
             if not source or not source[0].isdigit():
                 continue
             ts=int(source[0]);ts=ts//1000 if ts>10**14 else ts
+            if needed is not None and ts not in needed:
+                continue
             close_ts=int(source[6]);close_ts=close_ts//1000 if close_ts>10**14 else close_ts
             prices=list(map(float,source[1:5]));quote=float(source[7]);taker=float(source[10])
             if (not start<=ts<end or ts%interval or close_ts!=ts+interval-1
