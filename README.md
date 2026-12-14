@@ -69,3 +69,9 @@ python3 research/alpha_marketwide_2026/compare_scopes.py "$run/input" "$run/outp
 使用 `snapshot_study.py` 对当前在线 Alpha 名单做月度 K 线回放，可同时查看连续 90 天和
 三个独立的 30 天账户。使用 `funding_sensitivity.py` 核对固定交易账本在历史资金费率下的表现。
 当前名单无法还原历史移除的币种，结果仅适合探索。见[数据准备、分段和资金费说明](research/alpha_marketwide_2026/ENTRY_TIMING.md#用一份当前名单做-90-天回看)。
+
+### Alpha 多空入场时机复验
+
+`entry_validation.py` 用同一批向上放量突破，对比首次缩量回踩做多、涨后首次跌回做空与再破低点做空。
+它分别回放五种过滤条件，并对同一信号的实际模拟成交时间和价格进行配对。
+见[规则、运行命令与两个 90 天区间的结果](research/alpha_marketwide_2026/ENTRY_VALIDATION.md)。

@@ -98,7 +98,8 @@ def candidates(market, start, cutoff, period_filter="both", alpha=None, coverage
     yield from rank_frames(*frames, start)
 
 
-def candidate_frames(market, start, cutoff, period_filter="both", alpha=None, coverage=None):
+def candidate_frames(market, start, cutoff, period_filter="both", alpha=None, coverage=None,
+                     *, include_structure=True):
     """Collect per-symbol inputs without making any cross-sectional selections."""
     impulses, structures, returns = defaultdict(list), defaultdict(list), defaultdict(dict)
     for symbol, (listed, quarters, hours, _) in market.items():
@@ -142,6 +143,8 @@ def candidate_frames(market, start, cutoff, period_filter="both", alpha=None, co
                           change_4h_pct=change, taker_buy_ratio=quarter["taker_buy_ratio_15m"])
             if identity:
                 common["alpha_id"], common["perp_onboard_ts"] = identity
+            if not include_structure:
+                common["change_24h_pct"] = daily
             if radar and radar[0]["stage"] == "impulse":
                 r = radar[0]
                 period = r["impulse_period"]
@@ -152,6 +155,8 @@ def candidate_frames(market, start, cutoff, period_filter="both", alpha=None, co
                     "level": feat[boundary + period],
                     "impulse_quote_per_5m": feat["quote_volume_" + period] / (3 if period == "15m" else 12),
                 })
+            if not include_structure:
+                continue
             point = P.classify_chanlun_standard(quarters[max(0, i - 198):i + 1], P.TH,
                                                 interval_ms=Q, as_of_ts=ts)
             if point.signal not in POINTS.get(point.side, ()):
@@ -230,14 +235,14 @@ def observations(market, grids, start, cutoff, asof, context, period_filter="bot
     yield from evaluate_sources(sources, market, grids, asof, context, alpha)
 
 
-def evaluate_sources(sources, market, grids, asof, context, alpha=None):
+def evaluate_sources(sources, market, grids, asof, context, alpha=None, *, decide=confirmations):
     for source in sources:
         s, ts = source["symbol"], source["signal_ts"]
         if "point" in source:
             decisions = [{**source, "route": "chanlun", "wait_min": 0, "status": "confirmed",
                           "source_side": source["side"], "decision_ts": ts, "status_ts": ts}]
         else:
-            decisions = confirmations(source, grids[s], asof)
+            decisions = decide(source, grids[s], asof)
         quarters = market[s][1]
         for row in decisions:
             decision = row["decision_ts"]
