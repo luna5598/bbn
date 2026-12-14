@@ -26,10 +26,11 @@ DELAYS = dict(warning=1, minute=1, close=1, wait=5)
 MIXED = dict(fade_loss="minute", fade_reclaim="close", weak_retest="close")
 
 
-def touch(source, grid):
+def touch(source, grid, *, asof=None):
     """First low-volume support test that closes above the breakout. No later rally required."""
     ts, level = source["signal_ts"], source["level"]
-    for t in range(ts, ts+WAIT, FIVE):
+    end = ts+WAIT if asof is None else min(ts+WAIT, asof//FIVE*FIVE)
+    for t in range(ts, end, FIVE):
         b = grid[t]
         if b[4] <= level:
             break
@@ -38,11 +39,12 @@ def touch(source, grid):
     return None
 
 
-def watches(source, grid):
+def watches(source, grid, *, asof=None):
     ts = source["signal_ts"]
-    rows = {r["route"]: r for r in signals(source, grid, ts+WAIT)}
+    end = ts+WAIT if asof is None else min(ts+WAIT, asof)
+    rows = {r["route"]: r for r in signals(source, grid, end)}
     if source["kind"] == "radar":
-        hit = touch(source, grid)
+        hit = touch(source, grid, asof=end)
         if hit:
             yield "weak_retest", hit[0], hit[1], rows.get(RETEST)
         if SHORT in rows:
@@ -120,9 +122,12 @@ def minute_grid(cache, records, symbol, rows):
     return grid
 
 
-def confirmation(row, grid):
+def confirmation(row, grid, *, asof=None):
     """First one-minute close back through the frozen level after the warning."""
-    for t in range(row["warning_ts"], row["signal_ts"]+WAIT, MINUTE):
+    end = row["signal_ts"]+WAIT
+    if asof is not None:
+        end = min(end, asof//MINUTE*MINUTE)
+    for t in range(row["warning_ts"], end, MINUTE):
         b = grid[t]
         if b[7] <= 0:
             continue
@@ -139,7 +144,7 @@ def confirmation(row, grid):
     return None
 
 
-def risk_at(row, grid, decision, entry):
+def risk_at(row, grid, decision, entry, *, opening=None):
     """Use only the five minutes ending at the decision for the structural stop."""
     atr = row["states"].get(str(decision//Q*Q))
     if not atr:
@@ -148,18 +153,20 @@ def risk_at(row, grid, decision, entry):
     boundary = identity.get("next_announced_boundary")
     if not identity["allowed"] or (boundary and boundary["settlement_ts"] < entry+HOLD):
         return None, "identity_blocked"
-    if grid[entry][7] <= 0:
-        return None, "no_fill"
+    if opening is None:
+        if grid[entry][7] <= 0:
+            return None, "no_fill"
+        opening = grid[entry][1]
     last = [grid[t] for t in range(decision-FIVE, decision, MINUTE) if grid[t][7] > 0]
     if not last:
         return None, "no_confirmation"
     bar = [decision-FIVE, last[0][1], max(b[2] for b in last), min(b[3] for b in last),
            last[-1][4], 0, decision-1, sum(b[7] for b in last)]
     event = dict(side=row["side"], decision_ts=decision, atr=atr)
-    risk = candle_distance(event, bar, grid[entry][1])
+    risk = candle_distance(event, bar, opening)
     if not risk:
         return None, "risk_band"
-    if row["side"] == "多" and grid[entry][1] <= risk:
+    if row["side"] == "多" and opening <= risk:
         return None, "invalid_stop"
     return risk, "eligible"
 
@@ -227,7 +234,7 @@ def next_stop_R(stop, close, arm, trail):
     return max(stop, level)
 
 
-def exit_path(bars, target, arm, trail):
+def exit_path(bars, target, arm, trail, *, final=True):
     """Use the existing stop throughout each minute. Ratchet only after the close."""
     stop, armed, last = -1., None, None
     for i, bar in enumerate(bars, 1):
@@ -244,7 +251,7 @@ def exit_path(bars, target, arm, trail):
         elif target is not None and best >= target:
             reason, value = "target", target
         else:
-            if i < len(bars):
+            if i < len(bars) or not final:
                 stop = next_stop_R(stop, close, arm, trail)
                 if stop >= 0 and armed is None:
                     armed = i
@@ -252,7 +259,7 @@ def exit_path(bars, target, arm, trail):
         return dict(R=value, minute=i, reason=reason, armed=armed, stop=stop)
     if last is None:
         raise ValueError("Untraded holding period")
-    return dict(R=last, minute=len(bars), reason="hold", armed=armed, stop=stop)
+    return dict(R=last, minute=len(bars), reason="hold" if final else "open", armed=armed, stop=stop)
 
 
 def simulate(row, grid, clock, decision):

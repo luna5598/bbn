@@ -35,11 +35,14 @@ def pressure(side, bars):
     return current > max(.5, previous) if side == "多" else current < min(.5, previous)
 
 
-def advance(row, grid):
+def advance(row, grid, *, asof=None):
     """One alert before any 1m breach. Never consult the later confirmation or its fill."""
     side = row["side"]
     sign = 1 if side == "多" else -1
-    for t in range(row["warning_ts"], row["signal_ts"]+WAIT, MINUTE):
+    end = row["signal_ts"]+WAIT
+    if asof is not None:
+        end = min(end, asof//MINUTE*MINUTE)
+    for t in range(row["warning_ts"], end, MINUTE):
         b = grid[t]
         if b[7] <= 0:
             continue
