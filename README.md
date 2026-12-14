@@ -95,3 +95,6 @@ python3 research/alpha_marketwide_2026/compare_scopes.py "$run/input" "$run/outp
 
 追加 `--zero-cost` 可按纯价格距离计算 2.5R，`--downside-longs` 可增加两种下跌反转做多信号。
 两项均为可选的离线对照。见[零成本结果与固定入场后的 24 小时追踪](research/alpha_marketwide_2026/RR_ZERO_COST.md)。
+
+`rr_timing.py` 在同一批 Alpha 信号上独立回放确认后立即与等待 5 分钟的成交，对照三种止损及市场方向。
+见[360 天入场时机复验和逐笔配对方法](research/alpha_marketwide_2026/RR_TIMING.md)。

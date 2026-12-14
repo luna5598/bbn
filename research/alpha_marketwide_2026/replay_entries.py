@@ -236,6 +236,16 @@ def observations(market, grids, start, cutoff, asof, context, period_filter="bot
 
 
 def evaluate_sources(sources, market, grids, asof, context, alpha=None, *, decide=confirmations):
+    for row, ready in prepare_sources(sources, market, grids, asof, context, alpha, decide=decide):
+        if not ready:
+            yield row, None
+            continue
+        event, row["evaluation"] = execute(row, grids[row["symbol"]], row["atr"], asof)
+        yield row, event
+
+
+def prepare_sources(sources, market, grids, asof, context, alpha=None, *, decide=confirmations):
+    """Yield decisions and pre-execution eligibility, without inspecting a future fill."""
     for source in sources:
         s, ts = source["symbol"], source["signal_ts"]
         if "point" in source:
@@ -249,10 +259,10 @@ def evaluate_sources(sources, market, grids, asof, context, alpha=None, *, decid
             observed_until = asof if row["status"] == "watch" else row["status_ts"]
             if alpha and not alpha.unchanged(s, ts, observed_until):
                 row.update(status="invalidated", decision_ts=None, evaluation="alpha_unavailable")
-                yield row, None
+                yield row, False
                 continue
             if decision is None:
-                yield row, None
+                yield row, False
                 continue
             quarter_end = decision // Q * Q
             right = bisect_right(quarters, quarter_end - Q, key=lambda b: b[0])
@@ -267,18 +277,17 @@ def evaluate_sources(sources, market, grids, asof, context, alpha=None, *, decid
                        available_ms=external.get("available_ms"))
             if ts + FOLLOWUP > asof:
                 row["evaluation"] = "immature"
-                yield row, None
+                yield row, False
                 continue
             if alpha and not alpha.unchanged(s, ts, decision + FIVE):
                 row["evaluation"] = "alpha_unavailable_at_entry"
-                yield row, None
+                yield row, False
                 continue
             if sum(b[7] for b in closed) < LIQUID:
                 row["evaluation"] = "low_liquidity"
-                yield row, None
+                yield row, False
                 continue
-            event, row["evaluation"] = execute(row, grids[s], atr, asof)
-            yield row, event
+            yield row, True
 
 
 def compare(events, grids, start, end, config, factor):

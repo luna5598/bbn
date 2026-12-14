@@ -13,10 +13,11 @@ from fetch_market import FIVE, store, unpack
 from early_signals import BREAK, LONG, LOSS, RETEST, SHORT, WAIT, decisions, scan, select
 from entry_context import load_rates
 from entry_validation import account
-from replay_entries import FOLLOWUP, P, evaluate_sources
+from replay_entries import FOLLOWUP, P, prepare_sources
 from snapshot_study import DAY, jobs_for, read_symbol, utc_day
 from baseline_execution import simulate_next_open
 from entry_timing import HOLD
+from instrument_identity import historical_identity
 from trade_costs import price_costs
 
 REJECT = "failed_reclaim"
@@ -150,24 +151,47 @@ def candle_distance(event, bar, opened):
     return distance if .5*atr <= distance <= 2*atr else None
 
 
+def entry_candidate(row, grid, end, delay):
+    """Check the fill before choosing a stop. Do not impose a 2 ATR stop on other modes."""
+    if delay not in (0, 5):
+        raise ValueError("Invalid entry delay")
+    entry = row["decision_ts"]+delay*60_000
+    if not row["atr"] or row["atr"] <= 0:
+        return None, "missing_atr"
+    if entry+HOLD > end:
+        return None, "immature"
+    identity = historical_identity(row["symbol"], entry)
+    boundary = identity.get("next_announced_boundary")
+    if not identity["allowed"] or (boundary and boundary["settlement_ts"] < entry+HOLD):
+        return None, "identity_blocked"
+    if grid[entry][7] <= 0:
+        return None, "no_entry_volume"
+    return dict(row, entry_ts=entry, evaluation="evaluated"), "evaluated"
+
+
 def score(task):
     job, sources, cost, mode, routes = task
     symbol, end = job[1], job[5]
     data = read_symbol(job)
     grid = {b[0]: b for b in data[3]}
     orders, closes, counts = [], {}, {name: Counter() for name in routes}
-    for row, event in evaluate_sources(sources, {symbol: data}, {symbol: grid}, end, {}, decide=candidates):
+    for row, ready in prepare_sources(sources, {symbol: data}, {symbol: grid}, end, {}, decide=candidates):
         bucket = counts[row["route"]]
-        if not event:
+        if not ready:
             bucket[row["evaluation"]] += 1
             continue
+        event, status = entry_candidate(row, grid, end, 5)
+        if event is None:
+            bucket[status] += 1
+            continue
         entry = event["entry_ts"]
+        distance = 2*row["atr"]
         if mode == "candle":
             distance = candle_distance(event, grid[event["decision_ts"]-FIVE], grid[entry][1])
             if distance is None:
                 bucket["outside_risk_band"] += 1
                 continue
-            event = dict(event, stop_distance=distance)
+        event["stop_distance"] = distance
         path = [grid[t] for t in range(entry, entry+HOLD, FIVE)]
         order = fixed_exit(event, path, end, cost)
         if order is None:
