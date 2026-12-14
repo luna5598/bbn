@@ -63,3 +63,9 @@ python3 research/alpha_marketwide_2026/compare_scopes.py "$run/input" "$run/outp
 
 查看 `$run/output/scope_comparison.json` 及 `online`、`crypto` 下的入场报告。
 完整采集后加 `--offline` 可离线复验。全市场包含在线 Alpha，两组数字不能相加。
+
+### Alpha 长周期回看
+
+使用 `snapshot_study.py` 对当前在线 Alpha 名单做月度 K 线回放，可同时查看连续 90 天和
+三个独立的 30 天账户。使用 `funding_sensitivity.py` 核对固定交易账本在历史资金费率下的表现。
+当前名单无法还原历史移除的币种，结果仅适合探索。见[数据准备、分段和资金费说明](research/alpha_marketwide_2026/ENTRY_TIMING.md#用一份当前名单做-90-天回看)。

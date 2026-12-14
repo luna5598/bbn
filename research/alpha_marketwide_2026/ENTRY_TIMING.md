@@ -159,3 +159,47 @@ python3 research/alpha_marketwide_2026/replay_entries.py runs/archive runs/histo
 
 把历史对照和未参与调参的前向观察分开。优先检查多空各自是否达到 100 笔成交、
 平均 R 超过 0.1、盈利因子超过 1.2、双倍成本仍盈利且回撤改善。样本不足时保留模拟状态。
+
+## 用一份当前名单做 90 天回看
+
+仅在缺少分时 Alpha 名单、需要研究当前在线合约过去的表现时使用。
+此模式单独标记为 `retrospective_online_snapshot`。它无法还原已移除的币种和临时离线时段，
+存在幸存者偏差。已积累历史名单时，优先使用上文的 `--alpha-rosters`。
+
+下例使用 UTC 2026-09-02 至 2026-12-01（不含结束日）的 90 个完整交易日。
+只选用在评估结束后获取的一份在线 Alpha 名单。每轮使用独立的缓存和输出目录。
+
+```bash
+mkdir -p runs
+run=$(mktemp -d runs/alpha-history.XXXXXX)
+src=research/alpha_marketwide_2026
+snapshot=$(python3 "$src/alpha_roster.py" "$run/roster")
+python3 "$src/snapshot_study.py" "$snapshot" "$run/klines" "$run/output" \
+  --start 2026-09-02 --end 2026-12-01 --block-days 30 --workers 4 --download
+python3 "$src/funding_sensitivity.py" "$run/output" "$run/funding" --download
+```
+
+- `--download` 只为本次复验准备公开数据。保留原名单和缓存，去掉后两条命令中的
+  `--download` 可离线重放。资金费缓存按交易合约保存，按合约串行分页下载。切换日期需新建缓存。
+- 月包来自 [Binance Public Data](https://github.com/binance/binance-public-data)，核对 SHA-256。
+  在开始日前预留 199 小时。上市前的月包允许缺失，挂牌后首个 5 分钟时段无行情时，
+  允许首根线晚一根并记录 `first_bar_ms`。不补价格，其他缺口或重叠会终止回放。
+- 只聚合完整的 15 分钟线和小时线。聚合时忽略没有成交的子线对开高低收的影响，
+  整段零成交时保留行情源价格。按合约上市时间和 Alpha 上线时间中较晚的时刻限制信号。
+  各合约可以并行计算，所有合约汇总后才统一排名、去重和分配仓位。
+- `entry_summary.json` 中 `windows.full` 是连续账户，`block_1` 等为独立区间。
+  每段重新初始化资金，各自排除最后 7 小时 5 分钟内无法完整评估的信号。
+  分段只重置账户，保留历史行情和信号去重状态。分段笔数不一定加总为全期笔数。
+  `--block-days 0` 只输出连续账户。非零分段天数须能整除研究期。
+- `entries.json.gz` 保存观察和成交。多空按实际交易方向分组。
+  `paired_continuation` 使用实际共同成交的信号，口径见前文。
+- `funding_sensitivity.json` 对已成交的固定账本估算资金费影响。
+  依据 [合约历史资金费率](https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/rest-api/market-data)
+  中的结算费率和标记价格，按模拟数量估算收付。费率为正时多头支付、空头收取。
+  处在入场前后 1 分钟，或最早到最晚可能离场区间及其前后 1 分钟的结算，分别按收付和未收付
+  计算边界。输出 `mean_R_low` 和 `mean_R_high`，不重新分配仓位或复投。
+  覆盖检查拒绝空响应、乱序和超过 8 小时加 1 分钟的缺口，不能识别所有更短的漏报。
+  常规账户收益和最大回撤仍未计资金费，也未模拟盘口深度或强平。
+- 同一文件下的 `before_funding` 另外报告未计资金费的收益集中度。`mean_R_ex_top3`
+  剔除 R 最高的三笔，`mean_R_ex_top_symbol` 剔除累计 R 最高合约的全部交易。
+  两项都不补入原先因仓位不足被拒绝的交易，没有剩余交易时输出空值。

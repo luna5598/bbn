@@ -94,6 +94,12 @@ def read_history(folder, start):
 
 def candidates(market, start, cutoff, period_filter="both", alpha=None, coverage=None):
     """Rank the full roster before any route, outcome or diagnostic filter."""
+    frames = candidate_frames(market, start, cutoff, period_filter, alpha, coverage)
+    yield from rank_frames(*frames, start)
+
+
+def candidate_frames(market, start, cutoff, period_filter="both", alpha=None, coverage=None):
+    """Collect per-symbol inputs without making any cross-sectional selections."""
     impulses, structures, returns = defaultdict(list), defaultdict(list), defaultdict(dict)
     for symbol, (listed, quarters, hours, _) in market.items():
         stats = coverage[symbol] if coverage is not None else None
@@ -159,6 +165,10 @@ def candidates(market, start, cutoff, period_filter="both", alpha=None, coverage
                 structures[ts].append({**common, "side": side, "point": point.signal,
                                        "structure_ts": point.structure_ts, "level": point.stop})
 
+    return impulses, structures, returns
+
+
+def rank_frames(impulses, structures, returns, start):
     episodes = {}
     for ts in sorted(set(impulses) | set(structures)):
         ranked = sorted(impulses[ts], key=strategy.radar_rank_key, reverse=True)
@@ -216,7 +226,12 @@ def passes(row, factor):
 
 
 def observations(market, grids, start, cutoff, asof, context, period_filter="both", alpha=None, coverage=None):
-    for source in candidates(market, start, cutoff, period_filter, alpha, coverage):
+    sources = candidates(market, start, cutoff, period_filter, alpha, coverage)
+    yield from evaluate_sources(sources, market, grids, asof, context, alpha)
+
+
+def evaluate_sources(sources, market, grids, asof, context, alpha=None):
+    for source in sources:
         s, ts = source["symbol"], source["signal_ts"]
         if "point" in source:
             decisions = [{**source, "route": "chanlun", "wait_min": 0, "status": "confirmed",
