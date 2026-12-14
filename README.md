@@ -24,3 +24,28 @@ hermes cron create '16,46 * * * *' --name bbn-alpha --script bbn-alpha.sh --no-a
 ```
 
 全市场提醒使用 `python3 ~/bbn/hermes_bn_marketwide.py --scope crypto`，结果按扫描范围分目录保存。
+
+### 多空入场试验（离线模拟）
+
+原命令和 Hermes 的提醒时点不变。常规扫描的 `summary.json` 新增
+`short_breakdown.portfolios`，空头逐笔成交在 `replay.json.gz` 的
+`short_breakdown_trades` 中，多空账户独立统计。
+
+入场试验默认只扫描 **币安 Alpha 在线且有在交易的 USDT 加密永续合约** 的币种。
+离线、已下架、无对应永续合约或身份不明确的币种不参与排名，名单异常时不会转为全市场。
+使用新的目录采集 5 分钟行情，同时对照直接突破、缩量回踩或反抽、趋势延续、
+假突破反转和缠论共振。下列命令只生成本地报告，不发送消息或下单。
+
+```bash
+mkdir -p runs
+run=$(mktemp -d runs/timing.XXXXXX)
+python3 research/alpha_marketwide_2026/fetch_market.py "$run/input" --scope online --entry-timing
+python3 research/alpha_marketwide_2026/replay_entries.py "$run/input" "$run/output"
+```
+
+上述 72 小时试验按本轮 Alpha 名单回看。可另行运行
+`python3 research/alpha_marketwide_2026/alpha_roster.py runs/alpha-rosters`
+记录当时的在线合约，供未来分时复验。只有显式使用 `--scope crypto` 才改用全部加密 USDT 永续。
+结果见 `entry_summary.json` 和
+`entries.json.gz`。详见[入场规则、历史数据与复验说明](research/alpha_marketwide_2026/ENTRY_TIMING.md)。
+离线测试运行 `python3 -m unittest discover -s tests -v`。

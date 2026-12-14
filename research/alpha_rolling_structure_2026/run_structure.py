@@ -77,7 +77,7 @@ def chanlun_route(bars, starts, source, cache):
     return {"status": "only_pre_source_point" if old_point else "no_new_point"}
 
 
-def execution(alert, decision, quotes, atr, end, signal):
+def execution(alert, decision, quotes, atr, end, signal, *, side="多"):
     ts, symbol = decision["decision_ts"], alert["symbol"]
     entry = ts + Q
     if sum(quotes[t][7] for t in range(ts - 96 * Q, ts, Q)) < signal["liquidity_min_quote_24h"]:
@@ -95,12 +95,12 @@ def execution(alert, decision, quotes, atr, end, signal):
     stop = 2 * atr
     trail = 3 * atr
     result = simulate_next_open(entry, [quotes[t] for t in range(entry, entry + hold * Q, Q)],
-                                "多", stop, trail_distance=trail, horizon_candles=hold, as_of_ts=deadline)
+                                side, stop, trail_distance=trail, horizon_candles=hold, as_of_ts=deadline)
     assert result.gross_return is not None or result.reason == "invalid_levels", result.reason
     if result.gross_return is not None:
         assert result.fill_ts == entry and result.exit_ts_max <= deadline
     path = {**alert, **decision, "entry_ts": entry, "order": 4 + alert["order"],
-            "side": "多", "stop_distance": stop, "trail_distance": trail, "execution": asdict(result)}
+            "side": side, "stop_distance": stop, "trail_distance": trail, "execution": asdict(result)}
     return path, result.reason
 
 

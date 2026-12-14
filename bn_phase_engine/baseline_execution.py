@@ -8,10 +8,10 @@ from execution_path import (CANDLE_MS, ExecutionResult, SIDES, _positive, _times
 
 def simulate_next_open(signal_ts, candles, side, stop_distance,
                        target_price=None, trail_distance=None, horizon_candles=288,
-                       min_reward_fraction=0., as_of_ts=None):
-    """Enter at the first full quarter OPEN at/after the decision boundary.
+                       min_reward_fraction=0., as_of_ts=None, *, step_ms=CANDLE_MS):
+    """Enter at the first full candle OPEN at/after the decision boundary.
 
-    Trailing stops use completed quarter CLOSES only and activate next quarter.
+    Trailing stops use completed CLOSES only and activate next candle.
     The target is fixed at decision time. An open beyond/too near the target
     cancels the conditional entry; future high/low/close never decides entry.
     """
@@ -19,7 +19,8 @@ def simulate_next_open(signal_ts, candles, side, stop_distance,
     distance = _positive(stop_distance)
     trail = _positive(trail_distance)
     target = _positive(target_price)
-    if (timestamp is None or timestamp % CANDLE_MS or side not in SIDES
+    if (type(step_ms) is not int or step_ms <= 0
+            or timestamp is None or timestamp % step_ms or side not in SIDES
             or distance is None or target_price is not None and target is None
             or trail_distance is not None and trail is None
             or isinstance(horizon_candles, bool) or not isinstance(horizon_candles, int)
@@ -30,18 +31,18 @@ def simulate_next_open(signal_ts, candles, side, stop_distance,
         as_of_ts = _timestamp(as_of_ts)
         if as_of_ts is None:
             return ExecutionResult(reason="invalid")
-    end = timestamp + horizon_candles * CANDLE_MS
-    indexed, invalid = candle_index(candles, timestamp, end, as_of_ts)
+    end = timestamp + horizon_candles * step_ms
+    indexed, invalid = candle_index(candles, timestamp, end, as_of_ts, step_ms=step_ms)
     if invalid:
         return ExecutionResult(reason="invalid_candle")
     result = ExecutionResult()
     best = stop = initial_stop = None
     for offset in range(horizon_candles):
-        current_ts = timestamp + offset * CANDLE_MS
-        if as_of_ts is not None and current_ts + CANDLE_MS > as_of_ts:
+        current_ts = timestamp + offset * step_ms
+        if as_of_ts is not None and current_ts + step_ms > as_of_ts:
             return replace(result, reason="incomplete")
         if current_ts not in indexed:
-            matured = as_of_ts is not None and current_ts + CANDLE_MS <= as_of_ts
+            matured = as_of_ts is not None and current_ts + step_ms <= as_of_ts
             future = any(t > current_ts for t in indexed)
             return replace(result, reason="data_gap" if matured or future else "incomplete")
         bar = indexed[current_ts]
@@ -60,14 +61,14 @@ def simulate_next_open(signal_ts, candles, side, stop_distance,
             result = replace(result, fill_price=fill, fill_ts=timestamp,
                              fill_ts_min=timestamp, fill_ts_max=timestamp)
             best = fill
-        risk = _risk_exit(bar, side, stop, target)
+        risk = _risk_exit(bar, side, stop, target, step_ms=step_ms)
         if risk:
             price, reason, earliest, latest = risk
             if reason=="stop" and stop!=initial_stop:
                 reason="trailing_stop"
         elif offset == horizon_candles-1:
             price, reason = bar[4], "hold"
-            earliest = latest = current_ts+CANDLE_MS
+            earliest = latest = current_ts+step_ms
         else:
             if trail is not None:
                 best = max(best, bar[4]) if side == "多" else min(best, bar[4])

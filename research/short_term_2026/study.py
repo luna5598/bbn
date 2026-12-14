@@ -82,13 +82,15 @@ def first_trigger(signal, raw, hourly, times, hour_ends, kind):
     return None, "confirmation_timeout"
 
 
-def evaluate(events, series, start, end, parameters, fee=.05, slip=.05, *, after_exit=None):
+def evaluate(events, series, start, end, parameters, fee=.05, slip=.05, *, after_exit=None, step_ms=Q):
     """Full-notional reserved collateral; equivalent long cash accounting.
 
     Short positions return collateral plus signed PnL. No borrowed cash, margin
     leverage, or exchange liquidation mechanics are inferred from candle data.
     An optional callback may schedule one future order after an actual exit.
     """
+    if type(step_ms) is not int or step_ms <= 0:
+        raise ValueError("Invalid portfolio clock")
     initial = float(parameters["initial_equity"]); cash = initial
     active = {}; ledger = []; curve = []; counts = Counter(); failures = []
     scheduled = defaultdict(list)
@@ -100,7 +102,7 @@ def evaluate(events, series, start, end, parameters, fee=.05, slip=.05, *, after
         total = cash
         for symbol,p in active.items():
             x = p["event"]["execution"]
-            bar = series[symbol].get(ts-Q)
+            bar = series[symbol].get(ts-step_ms)
             if ts != p["entry_ts"] and bar is None:
                 failures.append({"reason":"missing_valuation", "symbol":symbol, "ts":ts}); return None
             raw = x["fill_price"] if ts == p["entry_ts"] else bar[4]
@@ -112,7 +114,7 @@ def evaluate(events, series, start, end, parameters, fee=.05, slip=.05, *, after
             total += collateral
         return total
 
-    for ts in range(start, end+Q, Q):
+    for ts in range(start, end+step_ms, step_ms):
         for symbol,p in list(active.items()):
             e = p["event"]; x = e["execution"]
             if x.get("gross_return") is None or x["exit_ts_max"] > ts:
@@ -134,7 +136,7 @@ def evaluate(events, series, start, end, parameters, fee=.05, slip=.05, *, after
                 follow_up = after_exit(e, ledger[-1])
                 if follow_up is not None:
                     when = follow_up["entry_ts"]
-                    if not ts < when < end or (when - start) % Q:
+                    if not ts < when < end or (when - start) % step_ms:
                         raise ValueError("Follow-up order must use a future portfolio clock tick")
                     scheduled[when].append(follow_up)
         if failures:
@@ -186,7 +188,7 @@ def evaluate(events, series, start, end, parameters, fee=.05, slip=.05, *, after
     by_symbol = defaultdict(float)
     for row in ledger: by_symbol[row["symbol"]] += row["pnl"]
     return {"valid":valid,"return_pct":100*(cash/initial-1) if valid else None,
-        "max_15m_close_liquidation_equity_drawdown_pct":dd,"final_equity":cash if valid else None,
+        f"max_{step_ms//60000}m_close_liquidation_equity_drawdown_pct":dd,"final_equity":cash if valid else None,
         "trades":len(ledger),"symbols":len(by_symbol),"win_rate_pct":100*sum(r["pnl"]>0 for r in ledger)/len(ledger) if ledger else None,
         "profit_factor":positive/negative if negative else None,"mean_R":average([r["R"] for r in ledger]),
         "median_hold_hours":statistics.median((r["exit_ts"]-r["entry_ts"])/H for r in ledger) if ledger else None,

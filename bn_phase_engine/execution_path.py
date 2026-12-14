@@ -47,7 +47,7 @@ def _timestamp(value) -> Optional[int]:
 
 
 def candle_index(candles: List[List[float]], start_ts: int, end_ts: int,
-                 as_of_ts: Optional[int] = None) -> Tuple[Dict[int, Optional[Bar]], bool]:
+                 as_of_ts: Optional[int] = None, *, step_ms: int = CANDLE_MS) -> Tuple[Dict[int, Optional[Bar]], bool]:
     """按时间索引相关已收盘 K 线；冲突与坏 OHLC 保留为显式坏数据。"""
     indexed: Dict[int, Optional[Bar]] = {}
     if not isinstance(candles, (list, tuple)):
@@ -61,9 +61,9 @@ def candle_index(candles: List[List[float]], start_ts: int, end_ts: int,
             return indexed, True
         if timestamp < start_ts or timestamp >= end_ts:
             continue
-        if as_of_ts is not None and timestamp + CANDLE_MS > as_of_ts:
+        if as_of_ts is not None and timestamp + step_ms > as_of_ts:
             continue
-        if timestamp % CANDLE_MS:
+        if timestamp % step_ms:
             return indexed, True
         try:
             values = tuple(_positive(candle[index]) for index in range(1, 5))
@@ -81,7 +81,7 @@ def candle_index(candles: List[List[float]], start_ts: int, end_ts: int,
 
 
 def _risk_exit(bar: Bar, side: str, stop: Optional[float], target: Optional[float],
-               passive_intrabar: bool = False):
+               passive_intrabar: bool = False, *, step_ms: int = CANDLE_MS):
     timestamp, open_price, high, low, close = bar
     if not passive_intrabar:
         gap_stop = stop is not None and (open_price <= stop if side == "多" else open_price >= stop)
@@ -93,9 +93,9 @@ def _risk_exit(bar: Bar, side: str, stop: Optional[float], target: Optional[floa
     if passive_intrabar:
         hit_target = hit_target and (close >= target if side == "多" else close <= target)
     if hit_stop:
-        return stop, "stop", timestamp, timestamp + CANDLE_MS
+        return stop, "stop", timestamp, timestamp + step_ms
     if hit_target:
-        return target, "tp", timestamp, timestamp + CANDLE_MS
+        return target, "tp", timestamp, timestamp + step_ms
     return None
 
 

@@ -39,6 +39,8 @@ def regime(up, total):
 
 def analyze(folder, output, scope):
     capture = json.loads((folder/"capture.json").read_text())
+    if "timing_asof_ms" in capture:
+        raise ValueError("Use replay_entries.py for --entry-timing captures")
     for name, digest in capture["sha256"].items():
         if hashlib.sha256((folder/name).read_bytes()).hexdigest() != digest:
             raise ValueError("Snapshot file changed: "+name)
@@ -154,18 +156,18 @@ def analyze(folder, output, scope):
     config=P.read(P.EXECUTION_PLAN)
     results={}
     audit_rows={}
-    for arm, alerts in (("baseline",baseline),("hour_up",structural)):
+    for arm, alerts, side in (("baseline", baseline, "多"), ("hour_up", structural, "多"),
+                              ("short_breakdown", short_breakdowns, "空")):
         known=[r for r in alerts if (r["symbol"],r["signal_ts"]) in outcomes]
         last=[r["symbol"] for r in alerts if r["signal_ts"]==cutoff]
         for s in last: current[s][arm+"_fresh_alert"]=True
-        detail=assess(known,events,outcomes,start,cutoff)
         paths=[]
         for r in known:
             ts,s=r["signal_ts"],r["symbol"]
             g=quotes[s]
             history=[g[t] for t in range(ts-15*Q,ts,Q)]
             atr=P.quarter_atr(history,[b[0] for b in history],ts)
-            path,_=P.execution(r,{"decision_ts":ts},g,atr,cutoff,plan["signal"])
+            path,_=P.execution(r,{"decision_ts":ts},g,atr,cutoff,plan["signal"],side=side)
             if path is not None: paths.append(path)
         portfolios={}
         trades={}
@@ -174,6 +176,13 @@ def analyze(folder, output, scope):
             if not x["valid"]:raise ValueError(x["failures"])
             portfolios[cost["name"]]={k:x[k] for k in ("trades","mean_R","return_pct")}
             trades[cost["name"]]=x["ledger"]
+        if side == "空":
+            # Keep the upward +10% labels out of the independent short ledger.
+            short_trades = trades
+            short_summary = dict(current_alerts=len(last), replay_alerts=len(alerts),
+                                 mature_alerts=len(known), portfolios=portfolios)
+            continue
+        detail=assess(known,events,outcomes,start,cutoff)
         audit_rows[arm]={"alerts":alerts, "mature_alert_labels":detail["alerts"], "trades":trades}
         results[arm]=dict(current_alerts=len(last), mature_alerts=len(known),
             excluded_mature_alerts=sum(r["signal_ts"]<=mature for r in alerts)-len(known),
@@ -208,13 +217,14 @@ def analyze(folder, output, scope):
         "mature_symbol_scans":len(outcomes),"current_hour_strokes":dict(Counter(r["hour_stroke"] for r in current.values() if "hour_stroke" in r)),
         "current_15m_points":dict(Counter(r["chanlun_15m"] for r in current.values() if "chanlun_15m" in r)),
         "rules":results,"excluded_series":excluded,
-        "short_breakdown":{"current_alerts":len(current_shorts),"replay_alerts":len(short_breakdowns)}}
+        "short_breakdown":short_summary}
     assert sum(g["scans"] for g in regimes.values())==len(outcomes)
     assert summary["tickers_24h"]["n"] == sum(ticker_fresh(all_tickers.get(s), capture["server_ms"]) for s in roster)
     output.mkdir(parents=True,exist_ok=True)
     P.dump(output/"summary.json",summary)
     (output/"replay.json.gz").write_bytes(gzip.compress(json.dumps(
-        {"events":events,"rules":audit_rows,"short_breakdown_alerts":short_breakdowns},
+        {"events":events,"rules":audit_rows,"short_breakdown_alerts":short_breakdowns,
+         "short_breakdown_trades":short_trades},
         ensure_ascii=False,allow_nan=False,
         separators=(",",":")).encode(),mtime=0))
     with (output/"market.csv").open("w",encoding="utf-8-sig",newline="") as f:

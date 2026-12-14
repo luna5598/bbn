@@ -80,6 +80,19 @@ def verify(folder, output, scopes=None):
             current_shorts = {s for s, ts in signals if ts == cutoff}
             assert len(current_shorts) == summary["short_breakdown"]["current_alerts"]
             assert current_shorts == {s for s, row in rows.items() if row["short_breakdown_fresh_alert"] == "True"}
+            if "portfolios" in summary["short_breakdown"]:
+                portfolios = summary["short_breakdown"]["portfolios"]
+                trades = detail["short_breakdown_trades"]
+                assert portfolios.keys() == trades.keys()
+                for scenario, ledger in trades.items():
+                    totals = portfolios[scenario]
+                    assert len(ledger) == totals["trades"]
+                    assert all(t["side"] == "空" and (t["symbol"], t["signal_ts"]) in signals
+                               and t["entry_ts"] == t["signal_ts"] + Q
+                               and t["entry_ts"] + 6 * H <= cutoff and t["exit_ts"] <= cutoff
+                               for t in ledger)
+                    if ledger:
+                        assert abs(sum(t["R"] for t in ledger)/len(ledger) - totals["mean_R"]) < 1e-10
         for arm, record in detail["rules"].items():
             results=summary["rules"][arm]
             signals = {(r["symbol"],r["signal_ts"]) for r in record["alerts"]}

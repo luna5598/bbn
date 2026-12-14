@@ -16,7 +16,7 @@ import urllib.request
 import zipfile
 
 BASE = "https://data.binance.vision/data/futures/um/monthly/klines"
-INTERVALS = {"15m": 900000, "1h": 3600000}
+INTERVALS = {"5m": 300000, "15m": 900000, "1h": 3600000}
 
 
 def fetch_monthly(cache, symbols, months, interval="15m", workers=12):

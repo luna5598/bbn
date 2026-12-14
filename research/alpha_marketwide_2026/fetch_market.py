@@ -20,7 +20,7 @@ sys.path.insert(0, str(ROOT / "bn_phase_engine"))
 from alpha_universe import ALPHA_URL, eligible_coin_perps, parse_tokens, resolve
 
 API = "https://fapi.binance.com/fapi/v1/"
-Q, H = 900000, 3600000
+FIVE, Q, H = 300000, 900000, 3600000
 REPLAY_HOURS = 72
 HOUR_HISTORY = 199
 SCOPES = ("online", "all", "crypto")
@@ -87,20 +87,24 @@ def parse_bars(rows, step, end, *, onboard=0, minimum=1):
     return data
 
 
-def fetch(folder, *, scope="all", workers=5):
+def fetch(folder, *, scope=None, workers=5, entry_timing=False):
+    if scope is None:
+        scope = "online" if entry_timing else "all"
     if scope not in SCOPES or workers < 1:
         raise ValueError("Invalid capture scope or worker count")
     folder.mkdir(parents=True, exist_ok=True)
     with (folder/"capture.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        return _fetch(folder, scope, workers)
+        return _fetch(folder, scope, workers, entry_timing)
 
 
-def _fetch(folder, scope, workers):
+def _fetch(folder, scope, workers, entry_timing):
     manifest = folder/"capture.json"
     previous = json.loads(manifest.read_text()) if manifest.exists() else None
     if previous and previous.get("capture_scope", scope) != scope:
         raise ValueError("Capture directory belongs to another scope")
+    if previous and ("timing_asof_ms" in previous) != entry_timing:
+        raise ValueError("Capture timing mode changed; use a new directory")
     # Resume a frozen capture with the identity rules and hourly depth it used.
     reviewed = previous.get("reviewed_alpha_pairs", False) if previous else scope != "crypto"
     hour_limit = previous.get("hour_limit", HOUR_HISTORY) if previous else HOUR_HISTORY + REPLAY_HOURS
@@ -138,13 +142,17 @@ def _fetch(folder, scope, workers):
         raise ValueError("Capture roster changed; use a new directory")
     if previous and not previous["errors"]:
         return previous
-    cutoff = scan_cutoff(server)
+    cutoff = server // Q * Q if entry_timing else scan_cutoff(server)
+    intervals = {"15m": (Q, 499, cutoff), "1h": (H, hour_limit, cutoff // H * H)}
+    if entry_timing:
+        # Include partial quarters only on the 5m clock. A single request
+        # covers the 72h replay plus the last two possible confirmation bars.
+        intervals["5m"] = (FIVE, REPLAY_HOURS * 12 + 2, server // FIVE * FIVE)
     abort = threading.Event()
     def one(symbol, interval):
         if abort.is_set():
             return symbol, interval, "rate limit"
-        step, count = (Q, 499) if interval == "15m" else (H, hour_limit)
-        end = cutoff//step*step
+        step, count, end = intervals[interval]
         onboard = int(universe[symbol]["perp_onboard_ts"])
         if onboard >= end:
             return symbol, interval, None
@@ -175,7 +183,7 @@ def _fetch(folder, scope, workers):
                 return symbol, interval, "rate limit"
     errors = []
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = [pool.submit(one,s,i) for s in sorted(universe) for i in ("15m","1h")]
+        futures = [pool.submit(one,s,i) for s in sorted(universe) for i in intervals]
         for n, f in enumerate(as_completed(futures), 1):
             s, i, error = f.result()
             if error: errors.append([s,i,error])
@@ -185,6 +193,8 @@ def _fetch(folder, scope, workers):
             "errors": sorted(errors), "sha256": {p.name:hashlib.sha256(p.read_bytes()).hexdigest()
                                                for p in sorted(folder.glob("*.json.gz"))
                                                if p.stem.split(".")[0] not in ("contracts","tickers")}}
+    if entry_timing:
+        info["timing_asof_ms"] = intervals["5m"][2]
     temporary = manifest.with_suffix(".tmp")
     temporary.write_text(json.dumps(info,ensure_ascii=False,allow_nan=False))
     os.replace(temporary, manifest)
@@ -195,8 +205,10 @@ def _fetch(folder, scope, workers):
 if __name__ == "__main__":
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory",type=Path,help="Separate directory per snapshot; rerunning resumes that snapshot.")
-    parser.add_argument("--scope", choices=SCOPES, default="all")
+    parser.add_argument("--scope", choices=SCOPES, help="Default: online for entry timing, all for legacy scans.")
     parser.add_argument("--workers", type=int, default=5)
+    parser.add_argument("--entry-timing", action="store_true",
+                        help="Capture every closed quarter plus native closed 5m bars for replay_entries.py.")
     args=parser.parse_args()
-    result = fetch(args.directory, scope=args.scope, workers=args.workers)
+    result = fetch(args.directory, scope=args.scope, workers=args.workers, entry_timing=args.entry_timing)
     raise SystemExit(1 if result["errors"] else 0)
