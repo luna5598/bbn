@@ -75,9 +75,9 @@ def collect_symbol(task):
     return job[1], result
 
 
-def collect(snapshot, cache, start, workers):
+def collect(snapshot, cache, start, workers, *, days=90):
     manifest = cache/"manifest-5m.json"
-    end = start+90*DAY
+    end = start+days*DAY
     jobs = jobs_for(unpack(snapshot), cache, P.read(manifest), start, end)
     with ProcessPoolExecutor(max_workers=workers) as pool:
         coverage, groups, changes, _ = select(pool.map(scan, jobs.values()), start, include_downside=True)
@@ -292,13 +292,14 @@ def score(task):
     return replay_rows(rows, minute_grid(cache, index, symbol, rows))
 
 
+def within(row, key, limit):
+    value = row["moves"][key]
+    return (value is not None and value > 0 and
+            value*MINUTE+row["entry_ts"]-row["decision_ts"] <= limit*MINUTE)
+
+
 def timing_stats(rows):
     """Deadlines start at signal emission, including the wait until entry."""
-    def within(row, key, limit):
-        value = row["moves"][key]
-        return (value is not None and value > 0 and
-                value*MINUTE+row["entry_ts"]-row["decision_ts"] <= limit*MINUTE)
-
     totals = dict(fills=len(rows), ambiguous=sum(x["moves"]["ambiguous"] for x in rows))
     for key in ("race", "half_touch", "half_close", "one_close", "first_green"):
         for limit in (5, 15, 30):
@@ -374,7 +375,7 @@ def evaluate(data, parts, hashes, output):
     return summary
 
 
-def run(data, cache, output, workers):
+def minute_tasks(data, cache):
     lookup, hashes = defaultdict(dict), {}
     for record in P.read(cache/"manifest-1m.json"):
         s, month = record["symbol"], record["month"]
@@ -386,6 +387,11 @@ def run(data, cache, output, workers):
         index = {m: lookup[symbol][m] for m in months_for(rows)}
         hashes.update({r["file"]: r["sha256"] for r in index.values()})
         tasks.append((cache, index, symbol, rows))
+    return tasks, hashes
+
+
+def run(data, cache, output, workers):
+    tasks, hashes = minute_tasks(data, cache)
     with ProcessPoolExecutor(max_workers=workers) as pool:
         return evaluate(data, pool.map(score, tasks), hashes, output)
 
