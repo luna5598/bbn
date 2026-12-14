@@ -104,3 +104,6 @@ python3 research/alpha_marketwide_2026/compare_scopes.py "$run/input" "$run/outp
 
 `entry_grade.py` 对照提前预警、原确认和按方向分级的入场，分别统计 0.5R 与固定 0.5% 的先手率。
 见[分级复验与 12 月失效样本](research/alpha_marketwide_2026/ENTRY_GRADE.md)。不改变线上信号。
+
+`regime_check.py` 在相同确认时点复验 Alpha 市场涨跌、持仓量及主动成交对做空的影响，区分首次触及 +0.5R 后收稳与回吐。
+见[市场环境与盈利保护复验](research/alpha_marketwide_2026/REGIME_CHECK.md)。仅离线评估，未启用新的入场限制。
