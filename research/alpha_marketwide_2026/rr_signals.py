@@ -1,11 +1,11 @@
-"""Replay Alpha entry signals with a fixed cost-adjusted 2.5R target. Research only."""
+"""Replay Alpha signals at 2.5R with modeled costs or pure price distances. Research only."""
 import argparse
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import asdict
 import hashlib
 import json
-from math import isclose
+from math import isclose, isfinite
 from pathlib import Path
 from statistics import mean
 
@@ -21,11 +21,59 @@ from trade_costs import price_costs
 
 REJECT = "failed_reclaim"
 ROUTES = (LONG, BREAK, RETEST, SHORT, LOSS, REJECT)
+DOWNSIDE = ("seller_fade", "low_reclaim")
 REWARD = 2.5
+
+
+def downside_longs(source, bars, asof):
+    """After a ranked downside impulse, compare easing selling with a confirmed reclaim."""
+    start, level = source["signal_ts"], source["level"]
+    if source["side"] != "空" or start % FIVE or start > asof:
+        raise ValueError("Expected a closed downside impulse")
+    warned = False
+    for t in range(start, min(start+WAIT, asof)-FIVE+1, FIVE):
+        b = bars[t]
+        if b[0] != t or b[6]+1 != t+FIVE:
+            raise ValueError("Invalid downside clock")
+        if b[7] <= 0:
+            continue
+        now = t+FIVE
+        row = dict(source, side="多", source_side="空", status="confirmed",
+                   decision_ts=now, status_ts=now)
+        if b[4] > level:
+            # Only the first close back above support can qualify, even if it fails.
+            if b[4] > b[1] and b[10] > .5*b[7]:
+                yield dict(row, route="low_reclaim")
+            break
+        if (not warned and source["change_24h_pct"] <= -10 and now < start+WAIT
+                and b[4] < level and b[4] > b[1]):
+            prev = bars[t-FIVE]
+            if (prev[7] > 0 and b[4] > prev[4] and
+                    b[10]/b[7] > max(.5, prev[10]/prev[7])):
+                warned = True
+                yield dict(row, route="seller_fade")
+
+
+def execution_plan(zero_cost):
+    config = P.read(P.EXECUTION_PLAN)
+    if zero_cost:
+        config = dict(config, scenarios=[dict(name="base", fee_pct=0., slippage_pct=0.)])
+    return config
+
+
+def result_dir(root, mode, zero_cost, downside):
+    if zero_cost:
+        root = root/"zero_cost"
+    if downside:
+        root = root/"downside_longs"
+    return root/mode
 
 
 def candidates(source, bars, asof):
     """After the first loss of support, allow one rejection before the original deadline."""
+    if source["kind"] == "downside":
+        yield from downside_longs(source, bars, asof)
+        return
     for row in decisions(source, bars, asof):
         yield row
         if row["route"] != LOSS:
@@ -47,12 +95,16 @@ def candidates(source, bars, asof):
 
 def levels(opened, side, distance, cost):
     """Solve the linear net P&L for +2.5 times the loss at the raw price stop."""
-    if side not in ("多", "空") or distance <= 0:
+    if side not in ("多", "空") or not all(isfinite(v) and v > 0 for v in (opened, distance)):
         raise ValueError("Invalid risk geometry")
     sign = 1 if side == "多" else -1
     stop = opened-sign*distance
     if stop <= 0:
         return None
+
+    if cost["fee_pct"] == cost["slippage_pct"] == 0:
+        target = opened+sign*REWARD*distance
+        return (stop, target) if target > 0 else None
 
     def net(price):
         return price_costs(opened, price, side, cost["fee_pct"],
@@ -99,11 +151,11 @@ def candle_distance(event, bar, opened):
 
 
 def score(task):
-    job, sources, cost, mode = task
+    job, sources, cost, mode, routes = task
     symbol, end = job[1], job[5]
     data = read_symbol(job)
     grid = {b[0]: b for b in data[3]}
-    orders, closes, counts = [], {}, {name: Counter() for name in ROUTES}
+    orders, closes, counts = [], {}, {name: Counter() for name in routes}
     for row, event in evaluate_sources(sources, {symbol: data}, {symbol: grid}, end, {}, decide=candidates):
         bucket = counts[row["route"]]
         if not event:
@@ -127,26 +179,28 @@ def score(task):
     return symbol, orders, closes, counts
 
 
-def prepare(snapshot, root, start, workers, mode="atr"):
+def prepare(snapshot, root, start, workers, mode="atr", *, zero_cost=False, downside=False):
     if mode not in ("atr", "candle"):
         raise ValueError("Unknown stop mode")
     end = start+90*DAY
     cache = root/"klines"
     manifest = cache/"manifest-5m.json"
     jobs = jobs_for(unpack(snapshot), cache, P.read(manifest), start, end)
-    config = P.read(P.EXECUTION_PLAN)
+    config = execution_plan(zero_cost)
+    routes = ROUTES+DOWNSIDE if downside else ROUTES
     cost = next(c for c in config["scenarios"] if c["name"] == "base")
     with ProcessPoolExecutor(max_workers=workers) as pool:
-        coverage, groups, _, _ = select(pool.map(scan, jobs.values()), start)
-        tasks = [(jobs[s], sources, cost, mode) for s, sources in sorted(groups.items())]
-        events, closes, counts = [], {}, {name: Counter() for name in ROUTES}
+        coverage, groups, _, _ = select(pool.map(scan, jobs.values()), start, include_downside=downside)
+        tasks = [(jobs[s], sources, cost, mode, routes) for s, sources in sorted(groups.items())]
+        events, closes, counts = [], {}, {name: Counter() for name in routes}
         for symbol, orders, prices, reasons in pool.map(score, tasks):
             events.extend(orders)
             closes[symbol] = prices
-            for route in ROUTES:
+            for route in routes:
                 counts[route].update(reasons[route])
     return dict(start=start, end=end, events=events, closes=closes, coverage=coverage,
                 membership_basis="retrospective_online_snapshot", stop_mode=mode, counts=counts, config=config,
+                zero_cost=zero_cost, downside_longs=downside,
                 snapshot_sha256=hashlib.sha256(snapshot.read_bytes()).hexdigest(),
                 manifest_sha256=hashlib.sha256(manifest.read_bytes()).hexdigest())
 
@@ -171,13 +225,22 @@ def evaluate(data, funding, output, fetch=False):
     marks = {s: {int(t): (None, None, None, None, c) for t, c in v.items()}
              for s, v in data["closes"].items()}
     windows, ledgers = {}, {}
-    routes = (*ROUTES, "combined") if "screen" in data else ROUTES
+    routes = tuple(data["counts"])
+    if "screen" in data:
+        routes += ("combined",)
+        if data.get("downside_longs"):
+            routes += ("original_six",)
     for name, left, right in [("full", start, end)]+[
             (f"block_{i+1}", start+i*30*DAY, start+(i+1)*30*DAY) for i in range(3)]:
         table = windows[name] = {}
+        eligible = [e for e in events if left <= e["signal_ts"] <= right-FOLLOWUP]
         for route in routes:
-            orders = [e for e in events if (route == "combined" or e["route"] == route)
-                      and left <= e["signal_ts"] <= right-FOLLOWUP]
+            if route == "combined":
+                orders = eligible
+            elif route == "original_six":
+                orders = [e for e in eligible if e["route"] in ROUTES]
+            else:
+                orders = [e for e in eligible if e["route"] == route]
             stats, books = account(orders, marks, left, right, data["config"], index)
             for scenario, trades in books.items():
                 stats[scenario].update(outcomes(trades))
@@ -204,6 +267,9 @@ def main():
     parser.add_argument("--start", type=utc_day, required=True, help="UTC date, inclusive")
     parser.add_argument("--stop", choices=("atr", "candle"), default="atr")
     parser.add_argument("--prior", type=Path, help="Previous 90-day directory for the candle-stop screen")
+    parser.add_argument("--frozen-from", type=Path, help="Reprice selections from a cost-aware screened directory")
+    parser.add_argument("--zero-cost", action="store_true", help="No fees or slippage in targets, screen or ledger")
+    parser.add_argument("--downside-longs", action="store_true", help="Also test seller fade and low reclaim")
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--download", action="store_true", help="Fetch missing public data")
     args = parser.parse_args()
@@ -211,6 +277,8 @@ def main():
         parser.error("Workers must be positive")
     if args.prior and args.stop != "candle":
         parser.error("--prior requires --stop candle")
+    if args.frozen_from and not (args.zero_cost and args.stop == "candle"):
+        parser.error("--frozen-from requires --zero-cost --stop candle")
     root, start = args.directory, args.start
     if args.prior and args.prior.resolve() == root.resolve():
         parser.error("Use separate directories for the prior and evaluation periods")
@@ -218,12 +286,19 @@ def main():
         cache = root/"klines"
         jobs = jobs_for(unpack(args.snapshot), cache, [], start, start+90*DAY)
         fetch_monthly(cache, jobs, list(month_keys(start-WARMUP, start+90*DAY)), "5m", args.workers)
-    data = prepare(args.snapshot, root, start, args.workers, args.stop)
-    summary = evaluate(data, root/"funding", root/args.stop, args.download)
+    data = prepare(args.snapshot, root, start, args.workers, args.stop,
+                   zero_cost=args.zero_cost, downside=args.downside_longs)
+    output = result_dir(root, args.stop, args.zero_cost, args.downside_longs)
+    summary = evaluate(data, root/"funding", output, args.download)
+    if args.frozen_from:
+        from rr_probability import frozen_selection
+        matched = frozen_selection(data, args.frozen_from)
+        summary = evaluate(matched, root/"funding", output/"frozen", args.download)
     if args.prior:
         from rr_probability import screen
-        selected = screen(data, args.prior/args.stop)
-        summary = evaluate(selected, root/"funding", root/args.stop/"screened", args.download)
+        prior = result_dir(args.prior, args.stop, args.zero_cost, args.downside_longs)
+        selected = screen(data, prior)
+        summary = evaluate(selected, root/"funding", output/"screened", args.download)
     for route, table in summary["windows"]["full"].items():
         base = table["base"]
         print(route, "fills", base["trades"], "targets", base["tp"], "mean R", base["mean_R"])

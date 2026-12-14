@@ -1,11 +1,12 @@
 """Estimate 2.5R frequencies with a frozen, immediately preceding 90-day candle-stop sample."""
 from collections import Counter, defaultdict
+import gzip
 from hashlib import sha256
 from heapq import nsmallest
+import json
 from math import log
 from statistics import mean, pstdev
 
-from fetch_market import unpack
 from replay_entries import P
 from snapshot_study import DAY
 from trade_costs import price_costs
@@ -23,7 +24,7 @@ def features(order):
             sign*(opened-order["level"])/atr, abs(order["target_price"]-opened)/atr)
 
 
-def stress_R(order, cost):
+def outcome_R(order, cost):
     x = order["execution"]
 
     def net(price):
@@ -40,7 +41,7 @@ def fit(history, cost, cutoff):
         x = order["execution"]
         if not cutoff-90*DAY <= order["signal_ts"] <= order["entry_ts"] < x["exit_ts_max"] <= cutoff:
             raise ValueError("Order outside training window")
-        by_route[order["route"]].append((features(order), x["reason"] == "tp", stress_R(order, cost)))
+        by_route[order["route"]].append((features(order), x["reason"] == "tp", outcome_R(order, cost)))
     model = {}
     for route, rows in by_route.items():
         if len(rows) >= K:
@@ -49,7 +50,7 @@ def fit(history, cost, cutoff):
     return model
 
 
-def estimate(model, order):
+def estimate(model, order, *, zero_cost=False):
     if order["route"] not in model:
         return None
     scales, rows = model[order["route"]]
@@ -61,8 +62,49 @@ def estimate(model, order):
     nearest = nsmallest(K, rows, key=distance)
     hits = sum(row[1] for row in nearest)
     average = mean(row[2] for row in nearest)
-    return dict(hits=hits, sample=K, stress_mean_R=average,
-                accepted=hits >= MIN_HITS and average > 0)
+    result = dict(hits=hits, sample=K, accepted=hits >= MIN_HITS and average > 0)
+    result["mean_R" if zero_cost else "stress_mean_R"] = average
+    return result
+
+
+def checked_replay(directory, meta):
+    raw = (directory/"rr_trades.json.gz").read_bytes()
+    if sha256(raw).hexdigest() != meta["trades_sha256"]:
+        raise ValueError("Prior trade file does not match its summary")
+    return json.loads(gzip.decompress(raw))
+
+
+def checked_orders(directory, meta):
+    return checked_replay(directory, meta)["orders"]
+
+
+def frozen_selection(data, reference):
+    """Reprice the original selections without using either run's realized outcomes."""
+    meta = P.read(reference/"rr_summary.json")
+    if (not data["zero_cost"] or data["stop_mode"] != "candle" or meta.get("zero_cost")
+            or "screen" not in meta or meta["target_R"] != 2.5
+            or meta["config"]["portfolio"] != data["config"]["portfolio"]
+            or any(meta[k] != data[k] for k in ("start", "end", "snapshot_sha256", "stop_mode"))):
+        raise ValueError("Expected a screened cost-aware reference from the same window and roster")
+
+    def key(e):
+        return tuple(e[k] for k in ("symbol", "route", "side", "signal_ts", "decision_ts", "entry_ts"))
+
+    previous = checked_orders(reference, meta)
+    index = {key(e): e for e in previous}
+    selected = []
+    for event in data["events"]:
+        old = index.pop(key(event), None)
+        if old is None:
+            continue
+        if (old["execution"]["fill_price"] != event["execution"]["fill_price"]
+                or old["stop_price"] != event["stop_price"]):
+            raise ValueError("Reference entry or stop changed")
+        selected.append(event)
+    if index or len(selected) != len(previous):
+        raise ValueError("Could not match every reference selection exactly once")
+    return dict(data, events=selected, screen=dict(frozen_trades_sha256=meta["trades_sha256"],
+                selections=len(selected)))
 
 
 def screen(data, prior):
@@ -71,23 +113,25 @@ def screen(data, prior):
     if (data["stop_mode"] != "candle" or meta["stop_mode"] != "candle" or "screen" in meta
             or meta["start"] != data["start"]-90*DAY or meta["end"] != data["start"]
             or meta["snapshot_sha256"] != data["snapshot_sha256"] or meta["config"] != data["config"]
+            or meta.get("zero_cost", False) != data.get("zero_cost", False)
+            or meta.get("downside_longs", False) != data.get("downside_longs", False)
             or meta["target_R"] != 2.5):
         raise ValueError("Expected the preceding unfiltered 90-day candle-stop run with the same roster and plan")
-    cost = next(c for c in data["config"]["scenarios"] if c["name"] == "double_cost")
-    path = prior/"rr_trades.json.gz"
-    digest = sha256(path.read_bytes()).hexdigest()
-    if digest != meta["trades_sha256"]:
-        raise ValueError("Prior trade file does not match its summary")
-    model = fit(unpack(path)["orders"], cost, data["start"])
+    scenario = "base" if data.get("zero_cost") else "double_cost"
+    cost = next(c for c in data["config"]["scenarios"] if c["name"] == scenario)
+    if data.get("zero_cost") and (cost["fee_pct"] or cost["slippage_pct"]):
+        raise ValueError("Nonzero cost in zero-cost history")
+    model = fit(checked_orders(prior, meta), cost, data["start"])
     counts = {route: Counter() for route in data["counts"]}
     selected = []
     for event in data["events"]:
-        result = estimate(model, event)
+        result = estimate(model, event, zero_cost=data.get("zero_cost", False))
         if result and result["accepted"]:
             selected.append(dict(event, prior_estimate=result))
             status = "selected"
         else:
             status = "below_threshold" if result else "insufficient_history"
         counts[event["route"]][status] += 1
-    return dict(data, events=selected, screen=dict(prior_trades_sha256=digest,
-                prior_start=meta["start"], min_hits=MIN_HITS, neighbors=K, counts=counts))
+    settings = dict(prior_trades_sha256=meta["trades_sha256"], prior_start=meta["start"],
+                    min_hits=MIN_HITS, neighbors=K, counts=counts, scenario=scenario)
+    return dict(data, events=selected, screen=settings)

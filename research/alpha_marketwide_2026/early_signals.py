@@ -80,7 +80,7 @@ def rank_warnings(frames, start):
                 yield dict(row, order=order, kind="long")
 
 
-def select(parts, start):
+def select(parts, start, *, include_downside=False):
     impulses, alerts, changes = defaultdict(list), defaultdict(list), defaultdict(dict)
     coverage = {}
     for symbol, info, moves, returns, candidates in parts:
@@ -96,6 +96,8 @@ def select(parts, start):
         if row["side"] == "多":
             radar[row["symbol"]].append(row["signal_ts"])
             grouped[row["symbol"]].append(dict(row, kind="radar"))
+        elif include_downside and row["side"] == "空":
+            grouped[row["symbol"]].append(dict(row, kind="downside"))
     for row in rank_warnings(alerts, start):
         grouped[row["symbol"]].append(row)
     return coverage, grouped, changes, radar

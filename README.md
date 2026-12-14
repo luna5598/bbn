@@ -92,3 +92,6 @@ python3 research/alpha_marketwide_2026/compare_scopes.py "$run/input" "$run/outp
 `rr_signals.py` 用两种止损对比六类多空信号，分开统计止盈、止损和 6 小时到期。
 `rr_probability.py` 只用上一段 90 天的数据筛选下一段。见[运行方法、逐段结果与样本限制](research/alpha_marketwide_2026/RR_SIGNALS.md)。
 这两项研究不接入实时提醒或下单。
+
+追加 `--zero-cost` 可按纯价格距离计算 2.5R，`--downside-longs` 可增加两种下跌反转做多信号。
+两项均为可选的离线对照。见[零成本结果与固定入场后的 24 小时追踪](research/alpha_marketwide_2026/RR_ZERO_COST.md)。

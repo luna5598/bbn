@@ -138,3 +138,112 @@ class HistoricalScreenTests(unittest.TestCase):
                     with patch.object(R.P, "read", return_value={**meta, **change}):
                         with self.assertRaisesRegex(ValueError, "preceding"):
                             self.ml.screen(data, prior)
+
+
+class ZeroCostTests(unittest.TestCase):
+    def test_distances_and_run_folders_are_independent(self):
+        zero = R.execution_plan(True)["scenarios"]
+        self.assertEqual(zero, [dict(name="base", fee_pct=0, slippage_pct=0)])
+        self.assertEqual(len(R.execution_plan(False)["scenarios"]), 2)
+        self.assertEqual(R.levels(100, "空", 2, zero[0]), (102, 95))
+        self.assertEqual(R.levels(100, "多", 2, zero[0]), (98, 105))
+        self.assertIsNone(R.levels(100, "空", 40, zero[0]))
+        folders = {R.result_dir(Path("run"), "candle", free, down)
+                   for free in (True, False) for down in (True, False)}
+        self.assertEqual(len(folders), 4)
+        self.assertIn(Path("run/candle"), folders)
+
+    def test_earlier_target_can_change_exit_reason(self):
+        event = dict(entry_ts=T, side="多", stop_distance=2)
+        path = [bar(T, high=105), bar(T+FIVE, low=98)]
+        path.extend(bar(T+i*FIVE) for i in range(2, R.HOLD//FIVE))
+        self.assertEqual(R.fixed_exit(event, path, T+R.HOLD, BASE)["execution"]["reason"], "stop")
+        zero = R.execution_plan(True)["scenarios"][0]
+        self.assertEqual(R.fixed_exit(event, path, T+R.HOLD, zero)["execution"]["reason"], "tp")
+
+    def test_screen_uses_no_stress_cost_on_zero_run(self):
+        import rr_probability as model
+        from unittest.mock import patch
+        meta = dict(start=T-90*R.DAY, end=T, stop_mode="candle", target_R=2.5,
+                    zero_cost=True, config=R.execution_plan(True), trades_sha256="abc", snapshot_sha256="x")
+        e = dict(atr=1, route="retest", side="多", entry_ts=T-2*FIVE, signal_ts=T-3*FIVE,
+                 level=99, stop_price=98, target_price=105, taker_buy_ratio=.6, quote_24h=1e7,
+                 execution=dict(fill_price=100, reason="tp", exit_price=105, exit_ts_max=T))
+        loss = dict(e, execution=dict(e["execution"], reason="stop", exit_price=98))
+        current = dict(e, entry_ts=T+FIVE, signal_ts=T, execution=dict(fill_price=100))
+        data = dict(meta, start=T, counts={"retest": {}}, events=[current])
+        with patch.object(R.P, "read", return_value=meta), patch.object(
+                model, "checked_orders", return_value=[e]*30+[loss]*70):
+            result = model.screen(data, Path("prior"))
+            estimate = result["events"][0]["prior_estimate"]
+            self.assertAlmostEqual(estimate["mean_R"], .05)
+            self.assertNotIn("stress_mean_R", estimate)
+            for change in (dict(zero_cost=False), dict(downside_longs=True)):
+                with self.assertRaises(ValueError):
+                    model.screen(dict(data, **change), Path("prior"))
+
+    def test_frozen_matching_uses_plan_not_outcome(self):
+        import rr_probability as model
+        from unittest.mock import patch
+        event = dict(symbol="ABCUSDT", route="near_high", side="多", signal_ts=T, decision_ts=T,
+                     entry_ts=T+FIVE, stop_price=98, execution=dict(fill_price=100, reason="tp"))
+        old = dict(event, execution=dict(fill_price=100, reason="stop"))
+        meta = dict(start=T, end=T+R.DAY*90, snapshot_sha256="x", stop_mode="candle", target_R=2.5,
+                    screen={}, config=R.execution_plan(False), trades_sha256="abc")
+        data = dict(meta, zero_cost=True, config=R.execution_plan(True), events=[event])
+        with patch.object(R.P, "read", return_value=meta), patch.object(
+                model, "checked_orders", return_value=[old]):
+            self.assertEqual(model.frozen_selection(data, Path("old"))["events"], [event])
+            for events in ([], [dict(event, stop_price=99)], [dict(event, entry_ts=T)]):
+                with self.assertRaises(ValueError):
+                    model.frozen_selection(dict(data, events=events), Path("old"))
+
+
+class DownsideLongTests(unittest.TestCase):
+    def signals(self, bars, now, change=-10):
+        source = dict(side="空", signal_ts=T, level=100, change_24h_pct=change, kind="downside")
+        grid = {b[0]: b for b in bars}
+        grid[T-FIVE] = bar(T-FIVE, 99, 99, 96, 97)
+        return [(r["route"], r["decision_ts"], r["side"]) for r in R.candidates(source, grid, now)]
+
+    def test_warning_precedes_reclaim_on_closed_bars(self):
+        bars = [bar(T, 97, 99, 97, 98, .55), bar(T+FIVE, 98, 102, 98, 101, .55)]
+        self.assertEqual(self.signals(bars, T+FIVE-1), [])
+        self.assertEqual(self.signals(bars, T+FIVE), [("seller_fade", T+FIVE, "多")])
+        self.assertEqual(self.signals(bars, T+2*FIVE),
+                         [("seller_fade", T+FIVE, "多"), ("low_reclaim", T+2*FIVE, "多")])
+        self.assertEqual(self.signals(bars, T+2*FIVE, -9), [("low_reclaim", T+2*FIVE, "多")])
+
+    def test_failed_first_reclaim_and_deadline(self):
+        bars = [bar(T, close=101, buy=.5), bar(T+FIVE, close=101, buy=.7)]
+        self.assertEqual(self.signals(bars, T+2*FIVE), [])
+        bars = [bar(T+i*FIVE, 99, 99, 97, 97) for i in range(5)]
+        bars += [bar(T+5*FIVE, 97, 99, 97, 98, .7), bar(T+6*FIVE, close=101, buy=.7)]
+        self.assertEqual(self.signals(bars, T+7*FIVE), [])
+        bars[5] = bar(T+5*FIVE, close=101, buy=.7)
+        self.assertEqual(self.signals(bars, T+6*FIVE), [("low_reclaim", T+6*FIVE, "多")])
+
+
+class FollowupTests(unittest.TestCase):
+    def test_same_stop_and_target_after_timeout(self):
+        from rr_followup import extend
+        event = dict(symbol="BTCUSDT", side="多", entry_ts=T, stop_distance=2, target_price=105,
+                     execution=dict(reason="hold", fill_price=100, exit_price=100))
+        trade = dict(entry_fill=100, R=0, reason="hold")
+        grid = {t: bar(t) for t in range(T, T+R.DAY, FIVE)}
+        for high, low, expected in [(101, 99, "hold"), (105, 99, "tp"), (105, 98, "stop")]:
+            grid[T+R.HOLD] = bar(T+R.HOLD, high=high, low=low)
+            row, status = extend(event, trade, grid, T+R.DAY)
+            self.assertEqual((status, row["reason_24h"]), ("matched", expected))
+        self.assertEqual(extend(event, trade, grid, T+R.DAY-1), (None, "incomplete"))
+        grid[T] = bar(T, high=105)
+        with self.assertRaises(ValueError):
+            extend(event, trade, grid, T+R.DAY)
+
+    def test_early_winners_must_also_have_full_window(self):
+        from rr_followup import extend
+        e = dict(symbol="BTCUSDT", side="空", entry_ts=T, stop_distance=2, target_price=95,
+                 execution=dict(reason="tp", fill_price=100, exit_price=95))
+        t = dict(entry_fill=100, R=2.5, reason="tp")
+        self.assertIsNone(extend(e, t, {}, T+R.HOLD)[0])
+        self.assertEqual(extend(e, t, {}, T+R.DAY)[0]["R_24h"], 2.5)
