@@ -75,3 +75,9 @@ python3 research/alpha_marketwide_2026/compare_scopes.py "$run/input" "$run/outp
 `entry_validation.py` 用同一批向上放量突破，对比首次缩量回踩做多、涨后首次跌回做空与再破低点做空。
 它分别回放五种过滤条件，并对同一信号的实际模拟成交时间和价格进行配对。
 见[规则、运行命令与两个 90 天区间的结果](research/alpha_marketwide_2026/ENTRY_VALIDATION.md)。
+
+### Alpha 提前预警和市场方向切换
+
+`early_signals.py` 按 5 分钟收盘回放突破前量价异动和涨后主动买盘转弱。它记录没有得到后续确认的预警，
+比较提前与等待的独立账户，并核对按 Alpha 上涨占比切换方向的结果。
+见[预警条件、复验命令和结果](research/alpha_marketwide_2026/EARLY_SIGNALS.md)。仅离线研究，不更改实时信号。
