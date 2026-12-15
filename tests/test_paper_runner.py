@@ -112,7 +112,7 @@ class PaperTests(unittest.TestCase):
         self.step(0, 5, 7, 8)
         self.assertEqual(self.state["skipped"], {"missed_confirmation": 1})
         self.state = B.initial()
-        with patch.object(self.feed, "interest", return_value={}):
+        with patch.object(self.feed, "interest", return_value={}), patch.object(B.time, "sleep"):
             self.assertEqual(self.step(0, 5, 6, 7), [])
         self.assertEqual(self.state["skipped"], {"missing_context": 1})
         self.state = B.initial()
@@ -235,7 +235,7 @@ class DataTests(unittest.TestCase):
 
     def test_retry_wait_is_bounded_even_early_in_the_minute(self):
         def empty(*args, **kwargs):
-            self.advance(7)
+            self.advance(4.5)
             return []
         with patch.object(self.feed, "get", side_effect=empty) as get:
             self.assertIsNone(self.feed.opening(SYM, T))
@@ -284,6 +284,9 @@ class DataTests(unittest.TestCase):
     def test_saved_outbox_survives_interruption_and_status_is_local(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(cli, "PublicFeed") as connect:
             folder = Path(tmp)
+            scheduler = patch.object(cli, "scheduler_root", return_value=folder/"scheduler")
+            scheduler.start()
+            self.addCleanup(scheduler.stop)
             path = folder/"paper.json"
             state = dict(B.initial(), last=T, outbox=[dict(at=T, kind="warning", symbol=SYM, text="观察")])
             cli.save(path, state)

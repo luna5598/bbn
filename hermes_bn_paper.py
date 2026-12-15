@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """One idempotent Alpha paper tick. Only new notifications go to Hermes stdout."""
 import argparse
+from contextlib import contextmanager
 from datetime import datetime
 import fcntl
 import json
@@ -24,7 +25,7 @@ def save(path, state):
 
 def emit(path, state):
     if not state["outbox"]:
-        return
+        return False
     ready = now_ms()
     label = datetime.fromtimestamp(ready/1000, ZoneInfo("Asia/Tokyo")).strftime("%m-%d %H:%M:%S")
     lines = [f"BBN Alpha 模拟盘 · {label} JST"]
@@ -36,48 +37,109 @@ def emit(path, state):
     state.setdefault("events", []).extend(state["outbox"])
     state["outbox"] = []
     save(path, state)
+    return True
 
 
-def run(directory, *, prealerts=True, report=False):
-    directory.mkdir(exist_ok=True, parents=True)
-    path = directory/"paper.json"
-    with (directory/"paper.lock").open("a") as lock:
+@contextmanager
+def try_lock(path):
+    with path.open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            if report:
+            yield False
+        else:
+            yield True
+
+
+def scheduler_root():
+    # Stable across checkouts, timer types, working directories and BN_PAPER_DIR.
+    return Path.home()/".hermes/state/bbn"
+
+
+def read_json(path, default):
+    return json.loads(path.read_text(encoding="utf-8")) if path.exists() else default
+
+
+def claim(path, directory, at):
+    """Pin one active ledger across adjacent minutes, even if timer order flips."""
+    lease = read_json(path, {})
+    last = lease.get("last", 0)
+    if lease.get("directory") not in (None, str(directory)) and at <= last+2*MINUTE:
+        lease.update(suppressed_directory=str(directory), suppressed_at=at)
+        save(path, lease)
+        return False
+    if lease.get("directory") != str(directory) or at > last:
+        lease.update(directory=str(directory), last=at)
+        save(path, lease)
+    return True
+
+
+def process(path, state, at, prealerts):
+    emitted = emit(path, state)
+    if not due(state, at, prealerts=prealerts):
+        return
+    # Allow a just-closed candle to become available. Never shift the signal clock.
+    time.sleep(max(0, (at+2000-now_ms())/1000))
+    configure_proxy()
+    errors = tick(state, PublicFeed(), at, prealerts=prealerts)
+    save(path, state)
+    emitted = emit(path, state) or emitted
+    if errors:
+        print("模拟盘数据异常 | "+" | ".join(errors), file=sys.stderr)
+        # Hermes treats a nonzero script exit as a failed run. Preserve valid
+        # stdout even if another instrument failed in the same minute.
+        if not emitted:
+            return 1
+
+
+def run(directory, *, prealerts=True, report=False, skips=False, isolated=False):
+    directory = directory.expanduser().resolve()
+    directory.mkdir(exist_ok=True, parents=True)
+    path = directory/"paper.json"
+    root = directory if isolated else scheduler_root()
+    lease = root/"alpha-paper-scheduler.json"
+    # Keep the original per-ledger lock for compatibility with an older worker.
+    with try_lock(directory/"paper.lock") as locked:
+        if not locked:
+            if report or skips:
                 print("模拟盘正在更新", file=sys.stderr)
             return
-        state = json.loads(path.read_text(encoding="utf-8")) if path.exists() else initial()
+        state = read_json(path, initial())
         if state.get("version") != 1:
             raise ValueError("Unsupported paper state")
         if report:
-            print(json.dumps(status(state), ensure_ascii=False, indent=2))
+            summary = status(state)
+            summary["scheduler"] = read_json(lease, {})
+            print(json.dumps(summary, ensure_ascii=False, indent=2))
             return
-        emit(path, state)
-        at = now_ms()//MINUTE*MINUTE
-        if not due(state, at, prealerts=prealerts):
+        if skips:
+            for item in state.get("skip_log", []):
+                print(json.dumps(item, ensure_ascii=False))
             return
-        # Allow a just-closed candle to become available. Never shift the signal clock.
-        time.sleep(max(0, (at+2000-now_ms())/1000))
-        configure_proxy()
-        errors = tick(state, PublicFeed(), at, prealerts=prealerts)
-        save(path, state)
-        emit(path, state)
-        if errors:
-            print("模拟盘数据异常 | "+" | ".join(errors), file=sys.stderr)
-            return 1
+        root.mkdir(exist_ok=True, parents=True)
+        with try_lock(root/"alpha-paper-scheduler.lock") as leader:
+            if not leader:
+                return
+            at = now_ms()//MINUTE*MINUTE
+            if claim(lease, directory, at):
+                return process(path, state, at, prealerts)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--state", type=Path, default=Path(os.environ.get(
-        "BN_PAPER_DIR", Path.home()/".hermes/state/bbn/alpha-paper")))
-    parser.add_argument("--status", action="store_true", help="Show local stats without fetching or sending")
+    parser.add_argument("--state", type=Path, help="Ledger directory (default BN_PAPER_DIR or Hermes state)")
+    reports = parser.add_mutually_exclusive_group()
+    reports.add_argument("--status", action="store_true", help="Show local stats without fetching or sending")
+    reports.add_argument("--skips", action="store_true", help="Print retained skip records as JSON Lines")
+    parser.add_argument("--isolated", action="store_true", help="Run a separate test ledger with explicit --state")
     parser.add_argument("--no-prealerts", action="store_true", help="Only emit simulated opens, stop changes and exits")
     args = parser.parse_args()
+    default = Path(os.environ.get("BN_PAPER_DIR", scheduler_root()/"alpha-paper"))
+    if args.isolated and (not args.state or args.state.expanduser().resolve() == default.expanduser().resolve()):
+        parser.error("--isolated requires a separate test directory via --state")
     try:
-        return run(args.state, prealerts=not args.no_prealerts, report=args.status)
+        return run(args.state or default, prealerts=not args.no_prealerts, report=args.status,
+                   skips=args.skips, isolated=args.isolated)
     except (OSError, ValueError, KeyError, TypeError) as exc:
         print(f"BBN 模拟盘运行失败 | {exc}", file=sys.stderr)
         return 1

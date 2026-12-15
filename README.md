@@ -29,9 +29,10 @@ hermes cron create '16,46 * * * *' --name bbn-alpha --script bbn-alpha.sh --no-a
 
 独立入口 `python3 hermes_bn_paper.py --no-prealerts` 每次只执行一轮。每分钟调度时，正常每 15 分钟更新在线 Alpha 合约池，
 每 5 分钟检查候选，仅对待确认信号、待入场和模拟持仓使用分钟行情。没有任务的分钟不访问交易所。
-这个模式只输出模拟开仓、调整止损和退出。去掉 `--no-prealerts` 可额外接收提前预警。
+这个模式输出模拟开仓、调整止损、退出和到期数据异常。去掉 `--no-prealerts` 可额外接收提前预警。
 
-用 `python3 hermes_bn_paper.py --status` 查看本地统计。无需交易密钥，不下单，原有扫描任务保持不变。
+用 `python3 hermes_bn_paper.py --status` 查看调度目录、统计和近期异常，`python3 hermes_bn_paper.py --skips` 查看逐条跳过原因。
+同一用户下默认只允许一个模拟盘目录持续执行。升级已有任务无需重新创建定时器。无需交易密钥，不下单，原有半小时扫描任务保持不变。
 详见[模拟盘部署、数据延迟和验证结果](research/alpha_marketwide_2026/PAPER.md)。
 
 ### 多空入场试验（离线模拟）

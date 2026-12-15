@@ -1,6 +1,6 @@
 """Public USD-M observations for the Alpha paper runner. No signed API client."""
 import asyncio
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as FutureTimeout
 from http.client import IncompleteRead
 import json
 from math import isfinite
@@ -24,12 +24,37 @@ from snapshot_study import aggregate, listing
 
 OI_URL = "https://fapi.binance.com/futures/data/openInterestHist"
 OPEN_BACKOFF = (0, 1, 2, 4)  # seconds before each attempt, including the first
-OPEN_WINDOW_MS = 15_000
+OPEN_WINDOW_MS = 10_000
 DEPTH = 384  # 32 hours, including radar episode warm-up
 
 
 def now_ms():
     return time.time_ns()//1_000_000
+
+
+def bounded_call(seconds, fn, *args):
+    """Bound caller wait even when DNS or a slow response exceeds a socket timeout."""
+    if seconds <= 0:
+        raise TimeoutError("Observation deadline")
+    result = Future()
+
+    def run():
+        try:
+            result.set_result(fn(*args))
+        except Exception as exc:
+            result.set_exception(exc)
+
+    threading.Thread(target=run, daemon=True).start()
+    try:
+        return result.result(timeout=seconds)
+    except FutureTimeout as exc:
+        raise TimeoutError("Observation deadline") from exc
+
+
+def retryable(exc):
+    if isinstance(exc, HTTPError):
+        return 500 <= exc.code < 600
+    return isinstance(exc, (OSError, IncompleteRead, json.JSONDecodeError))
 
 
 def panel(history, at):
@@ -160,7 +185,7 @@ class PublicFeed:
             return panel(dict(data), at)
 
     def interest(self, symbol, end):
-        data = self.get(OI_URL, symbol=symbol, period="5m", endTime=end, limit=14)
+        data = self.get(OI_URL, timeout=4, symbol=symbol, period="5m", endTime=end, limit=14)
         values = {}
         for row in data:
             t = int(row["timestamp"])
@@ -214,23 +239,24 @@ class PublicFeed:
         if key in self.opening_checks:
             return self.opening_checks[key].get("price")
         deadline = min(at+MINUTE, start+OPEN_WINDOW_MS)
+        expires = time.monotonic()+(deadline-start)/1000
         trace = self.opening_checks[key] = dict(start_ms=start-at, attempts=[])
         for index, delay in enumerate(OPEN_BACKOFF):
             if self.abort.is_set() or self.retry_after:
                 raise OSError("Market data requests paused")
-            if now_ms()+delay*1000 >= deadline:
+            if now_ms()+delay*1000 >= deadline or time.monotonic()+delay >= expires:
                 break
             if delay:
                 time.sleep(delay)
             if not at <= now_ms() < deadline:
                 break
             try:
-                price, reason = self._sample_open(symbol, at, deadline, bool(delay))
+                remaining = min((deadline-now_ms())/1000, expires-time.monotonic())
+                price, reason = bounded_call(remaining, self._sample_open, symbol, at, deadline, bool(delay))
             except (OSError, IncompleteRead, json.JSONDecodeError) as exc:
                 reason = f"http_{exc.code}" if isinstance(exc, HTTPError) else type(exc).__name__
                 trace["attempts"].append(dict(ms=now_ms()-at, result=reason))
-                if (self.abort.is_set() or self.retry_after or
-                        isinstance(exc, HTTPError) and not 500 <= exc.code < 600):
+                if self.abort.is_set() or self.retry_after or not retryable(exc):
                     raise
                 if index+1 == len(OPEN_BACKOFF) or now_ms()+OPEN_BACKOFF[index+1]*1000 >= deadline:
                     raise OSError("Entry market data unavailable: "+reason) from exc
@@ -239,7 +265,7 @@ class PublicFeed:
                 trace["attempts"].append(dict(ms=now_ms()-at, result="invalid"))
                 raise
             received = now_ms()
-            if received >= deadline:
+            if received >= deadline or time.monotonic() >= expires:
                 price, reason = None, "deadline"
             trace["attempts"].append(dict(ms=received-at, result=reason))
             if price is not None:

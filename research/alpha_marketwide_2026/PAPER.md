@@ -10,25 +10,42 @@
 
 ```bash
 python3 -m pip install aiohttp  # 可选
-python3 hermes_bn_paper.py --state runs/paper-test --no-prealerts
-python3 hermes_bn_paper.py --state runs/paper-test --status
+python3 hermes_bn_paper.py --isolated --state runs/paper-test --no-prealerts
+python3 hermes_bn_paper.py --isolated --state runs/paper-test --status
 ```
 
 没有事件时第一条模拟命令不会输出消息。`--status` 只读取本地状态。试跑的独立目录与下面的长期任务分开。
 在开发环境用同一批 133 个合约试跑，复用连接的整池扫描约 14 至 16 秒，标准库约 59 秒。VPS 上应先检查
 `scan_ms` 和错误记录。整池扫描接近一分钟时，可能错过确认。
 
-## 定时运行
+## 升级已有模拟盘
 
-原有的半小时扫描和新入口互相独立。确认仓库在 `~/bbn`、Hermes 已配置 Telegram，再按需创建一次任务。
-使用虚拟环境时，将脚本里的 `python3` 换成该环境的解释器绝对路径。任务每分钟调用一次，程序按状态决定是否需要行情。
+在原仓库和原分支 `feature/entry-timing-replay` 中执行以下命令。示例假定已部署在 `~/bbn-paper` 并使用虚拟环境。
+使用与定时任务相同的系统用户、状态目录和解释器。无需清空数据或再次执行 `cron create`。
+
+```bash
+cd ~/bbn-paper
+git pull --ff-only origin feature/entry-timing-replay
+git log -1 --oneline
+.venv/bin/python hermes_bn_paper.py --status
+.venv/bin/python hermes_bn_paper.py --skips | tail -n 10
+hermes cron list
+```
+
+每次调度都会启动一个新进程，下一轮加载新代码。若有两个调度器，请核实两者使用的脚本、解释器和状态目录，
+保留指向现有账本的一个任务。部署在不同路径的旧脚本不会自动升级。旧版 `hermes_bn_marketwide.py` 是另一类扫描。
+
+## 首次定时运行
+
+原有的半小时扫描和新入口互相独立。确认仓库和解释器路径、Hermes 的 Telegram 目标，并确认没有相同任务后再创建。
+任务每分钟调用一次，程序按状态决定是否需要行情。
 
 ```bash
 mkdir -p ~/.hermes/scripts
-printf '%s\n' '#!/bin/sh' 'exec python3 "$HOME/bbn/hermes_bn_paper.py" --no-prealerts' > ~/.hermes/scripts/bbn-alpha-paper.sh
+printf '%s\n' '#!/bin/sh' 'exec "$HOME/bbn-paper/.venv/bin/python" "$HOME/bbn-paper/hermes_bn_paper.py" --no-prealerts' > ~/.hermes/scripts/bbn-alpha-paper.sh
 chmod +x ~/.hermes/scripts/bbn-alpha-paper.sh
 hermes cron create '* * * * *' --name bbn-alpha-paper --script bbn-alpha-paper.sh --no-agent --deliver telegram
-python3 ~/bbn/hermes_bn_paper.py --status
+~/bbn-paper/.venv/bin/python ~/bbn-paper/hermes_bn_paper.py --status
 ```
 
 | 范围 | 检查时点 | 处理 |
@@ -38,9 +55,21 @@ python3 ~/bbn/hermes_bn_paper.py --status
 | 空头触发、可选提前预警 | 进入观察条件后每分钟收盘 | 空头等首次跌回，提前预警每个原始事件最多一次 |
 | 待入场、模拟持仓 | 计划入场分钟及持仓后的每分钟 | 记录首价，复查止损，计算退出结果 |
 
-`--no-prealerts` 只保留模拟开仓、调整止损和退出。去掉该参数会增加接近观察线时的提醒，预警可能不会成交。
+`--no-prealerts` 保留模拟开仓、调整止损、退出和到期数据异常提醒。去掉该参数会增加接近观察线时的提醒，预警可能不会成交。
 同一轮事件合并输出到标准输出，由 Hermes 转发。脚本不直接调用 Telegram。报错写入标准错误。
-如果保留旧任务，它发出的消息仍会另行送达。
+同一轮既有可发送事件又有局部数据异常时，保留事件并返回成功，异常仍写入标准错误和状态文件。
+只有异常而没有可发送事件时返回失败。如果保留原半小时扫描任务，它发出的消息仍会另行送达。
+
+### 重复调度保护
+
+同一主机、同一用户主目录下，所有新版模拟盘进程共用 `~/.hermes/state/bbn/alpha-paper-scheduler.lock` 和调度记录。
+首次运行的目录取得执行权，每轮调度都会更新记录，包括空闲分钟。其他目录启动时会跳过。若原目录超过两分钟没有更新，
+下一个启动的目录可以接管。接管不会复制仓位，切换前应核对现有账本。每个目录仍有独立进程锁和同分钟去重。
+
+`--status` 的 `scheduler.directory` 标明当前调度目录，`last` 为最近一次获得调度权的分钟。
+`suppressed_directory` 和 `suppressed_at` 在拦截另一个目录的请求时更新。
+这项保护不会修改服务器的定时任务，无法协调跨主机、不同主目录或旧版脚本。
+仅独立试跑时使用 `--isolated --state 测试目录`，不要在长期任务中使用 `--isolated`。
 
 ## 入场和退出
 
@@ -54,6 +83,11 @@ python3 ~/bbn/hermes_bn_paper.py --status
   不设固定止盈上限，最长 6 小时。跳空可能穿过止损。手续费、滑点和资金费均按零计算。
 - 恢复运行后按历史分钟线检查已有仓位，不补开过期的信号。整池数据异常时停止本轮排名，至少等 5 分钟，
   本刻钟最多重试一次。收到限流响应时暂停请求并保存恢复时间。
+- 做空确认时，持仓量接口暂时不可用或缺少采样点时，先等待 1 秒再试，必要时再等 2 秒。最多请求 3 次，
+  限于这个确认分钟内的 10 秒窗口，所有请求使用同一组滞后时间点。遇到限流不再重试，缺数据不放宽条件。
+- 若收盘后的入场 K 线改写开盘价，保留已记录的模拟成交价和初始风险，用实际高低价和收盘价继续检查止损。
+  仓位 `opening_revision` 记录差异。到 6 小时仍无法取得可用行情时，释放名额并发出待核对提醒，
+  原仓位单列在 `unresolved`，不虚构退出价，也不计入已平仓收益。
 
 ## 核对时效和结果
 
@@ -85,8 +119,23 @@ python3 ~/bbn/hermes_bn_paper.py --status
 首价采集只针对有待入场信号的合约。首次查指定分钟，数据暂缺时分别等待 1、2、4 秒再查，最多请求 4 次。
 重查按当前时间取最近两根分钟线，严格匹配计划入场分钟。只接受有效且成交额大于零的本分钟开盘价。
 空响应（`empty`）、只返回前一分钟（`previous_minute`）、零成交额（`zero_volume`）、临时网络错误和 HTTP 5xx 可以重试。
-从首次查询开始最多接受 15 秒内的响应，并且必须在该分钟内返回，超时的价格不采用。遇到限流立即停止请求。
+从首次查询开始最多接受 10 秒内的响应，等待间隔和请求耗时都计入上限，并且必须在该分钟内返回，超时的价格不采用。遇到限流立即停止请求。
 不使用买卖盘或其他成交价替代，不改变原有分级、仓位、止损及扫描频率。
+
+### 跳过明细
+
+`paper.json` 的 `skip_log` 保存最近 1,000 条明细，与仓位原子写入。`--status` 显示其中最近 10 条。
+`--skips` 以 JSON Lines 输出所有保留明细，不采集行情或发送通知。旧版的累计次数沿用，历史缺少的逐笔记录无法追溯补齐。
+每条包含币种、处理分钟（UTC 毫秒及日本时间）、原因，以及当时可用的方向、路线和信号时间。
+
+| 原因 | 含义 |
+| --- | --- |
+| `oi_error` / `missing_context` | 持仓量查询失败或缺少筛选数据 |
+| `guard` / `ineligible` | 空头环境过滤或不满足市场、流动性条件 |
+| `watch_error` / `missed_confirmation` / `late_scan` | 观察行情异常、错过首个确认、处理跨分钟 |
+| `capacity` / `late` / `no_timely_open` / `opening_error` | 仓位限制、错过入场、首价暂缺或请求失败 |
+| `grade_b` / `risk_band` | 评级或止损距离未通过 |
+| `expired` | 候选到期未确认，只累计到 `expired_candidates` |
 
 ## 历史核对
 

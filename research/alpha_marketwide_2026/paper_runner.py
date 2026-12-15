@@ -1,14 +1,18 @@
 """Causal Alpha paper trading. A tick takes one closed-minute boundary in UTC ms."""
 from datetime import datetime
+from http.client import IncompleteRead
+import time
 from zoneinfo import ZoneInfo
 
 import entry_grade as G
 import first_move as F
 import regime_check as R
 from first_move import FIVE, HOLD, MINUTE, Q, WAIT
-from paper_feed import now_ms
+from paper_feed import bounded_call, now_ms, retryable
 
-DATA_ERRORS = (ValueError, OSError, KeyError, TypeError, IndexError, OverflowError)
+DATA_ERRORS = (ValueError, OSError, KeyError, TypeError, IndexError, OverflowError, IncompleteRead)
+OI_BACKOFF = (0, 1, 2)
+SKIP_HISTORY = 1000
 ROUTE = {"fade_loss": "买盘转弱后跌回", "fade_reclaim": "卖盘转弱后收复", "weak_retest": "弱市缩量回踩"}
 EXIT = {"initial": "初始止损", "cost": "保本退出", "lock": "锁利退出", "hold": "持仓到期", "gap_stop": "跳空退出"}
 
@@ -30,6 +34,8 @@ def stamp(at):
 def render(event):
     r, kind = event["row"], event["kind"]
     title = f"模拟{r['side']}｜{r['symbol']}｜"
+    if kind == "unresolved":
+        return title+"持仓到期，行情缺失，已释放模拟仓位，盈亏待核对"
     if kind == "warning":
         return title+f"提前预警 · {ROUTE[r['route']]}\n观察线 {r['line']:.9g}，等待确认"
     if kind == "entry":
@@ -48,9 +54,34 @@ def render(event):
     return title+f"{EXIT[out['reason']]} · {price(r, out['R']):.9g} · {out['R']:+.3f}R · {out['minute']} 分钟"
 
 
-def skip(state, reason):
-    counts = state["skipped"]
-    counts[reason] = counts.get(reason, 0)+1
+def skip(state, reason, row, now, detail=None):
+    """Audit terminal decisions, including those made before a pending order exists."""
+    if reason == "expired":
+        # Keep unconfirmed radar candidates separate from rejected entries.
+        state["expired_candidates"] = state.get("expired_candidates", 0)+1
+    else:
+        counts = state["skipped"]
+        counts[reason] = counts.get(reason, 0)+1
+    item = dict(at=now, time_jst=stamp(now), symbol=row["symbol"], reason=reason)
+    for field in ("side", "route", "signal_ts", "decision_ts", "entry_ts"):
+        if field in row:
+            item[field] = row[field]
+    if detail:
+        item["detail"] = detail
+    log = state.setdefault("skip_log", [])
+    log.append(item)
+    del log[:-SKIP_HISTORY]
+
+
+def expire(state, now, *, inclusive):
+    keep = []
+    for source in state["queue"]:
+        end = source["signal_ts"]+WAIT
+        if end > now or (end == now and not inclusive):
+            keep.append(source)
+        elif not source.get("done") and not source.get("failed"):
+            skip(state, "expired", source, now)
+    state["queue"] = keep
 
 
 def monitor(pos, feed, now):
@@ -60,8 +91,17 @@ def monitor(pos, feed, now):
     if end <= start:
         return None
     candles = feed.bars(pos["symbol"], MINUTE, end, (end-start)//MINUTE)
-    if candles[0][7] <= 0 or candles[0][1] != pos["opened"]:
-        raise ValueError("First trade changed")
+    if candles[0][7] <= 0:
+        raise ValueError("Missing entry candle volume")
+    if candles[0][1] != pos["opened"]:
+        # A revised open must never reprice the simulated fill or change the
+        # initial risk. Preserve the traded range and the closed candle close.
+        first = list(candles[0])
+        pos.setdefault("opening_revision", dict(at=now, reported=first[1], fill=pos["opened"]))
+        first[1] = pos["opened"]
+        first[2] = max(first[2], first[1])
+        first[3] = min(first[3], first[1])
+        candles = [first, *candles[1:]]
     bars = F.normalized(candles, pos["side"], pos["opened"], pos["risk"])
     out = F.exit_path(bars, *F.POLICIES[G.POLICY], final=end == start+HOLD)
     pos["moves"] = F.first_moves(bars[:out["minute"]])
@@ -76,13 +116,34 @@ def monitor(pos, feed, now):
     return None
 
 
-def prepare(row, grid, five, panel, feed, now):
+def interest_at(feed, symbol, now, clock):
+    """Retry the same lagged OI endpoints without advancing the confirmation clock."""
+    end = R.lagged(now)
+    deadline = min(now+MINUTE, clock()+10_000)
+    for attempt, delay in enumerate(OI_BACKOFF):
+        if feed.retry_after or clock()+delay*1000 >= deadline:
+            raise TimeoutError("OI unavailable before deadline")
+        if delay:
+            time.sleep(delay)
+        try:
+            data = bounded_call((deadline-clock())/1000, feed.interest, symbol, end)
+        except DATA_ERRORS as exc:
+            if feed.retry_after or not retryable(exc) or attempt+1 == len(OI_BACKOFF):
+                raise
+            continue
+        if clock() >= deadline:
+            raise TimeoutError("OI response arrived too late")
+        if data.get(end) and data.get(end-R.H):
+            return data
+    return {}
+
+
+def prepare(row, grid, five, panel, oi, now):
     """Freeze pre-entry observations. Only the short grade depends on the future fill."""
     name = row["symbol"]
     past = [grid[t] for t in range(now-FIVE, now, MINUTE)]
     volume = sum(b[7] for b in past)
     buy = sum(b[10] for b in past)/volume if volume else None
-    oi = feed.interest(name, R.lagged(now)) if row["side"] == "空" else {}
     prices = {t+FIVE: b[4] for t, b in five.items() if b[7] > 0}
     c = R.context(name, now, panel["rising"], prices, oi, buy)
     return dict(row, decision_ts=now, entry_ts=now+MINUTE, context=c, past=past)
@@ -123,7 +184,7 @@ def track_entry(state, order, result, feed, now):
     del checks[:-20]
 
 
-def check_source(source, panels, feed, now, prealerts):
+def check_source(source, panels, feed, now, prealerts, clock):
     """Refresh impulses on 5m closes, then check short triggers and optional early alerts."""
     ts, symbol = source["signal_ts"], source["symbol"]
     closed = now//FIVE*FIVE
@@ -140,7 +201,7 @@ def check_source(source, panels, feed, now, prealerts):
     grid = None
     done = source.setdefault("done", [])
     for route, warning, line, confirm in source["watch"]:
-        if route in done or warning >= now:
+        if route in done or route in source.get("failed", []) or warning >= now:
             continue
         short = route == "fade_loss"
         if not short and not confirm and (not prealerts or source.get("alerted")):
@@ -159,7 +220,7 @@ def check_source(source, panels, feed, now, prealerts):
         if str(now//Q*Q) not in states:
             if not short and confirm:
                 done.append(route)
-                rejected.append("ineligible")
+                rejected.append((dict(source, route=route, side="多"), "ineligible", None))
             continue
         row = dict(route=route, side="空" if short else "多", symbol=symbol, order=source["order"],
                    level=source["level"], line=line, signal_ts=ts, warning_ts=warning, states=states)
@@ -167,17 +228,28 @@ def check_source(source, panels, feed, now, prealerts):
             grid = {b[0]: b for b in feed.bars(symbol, MINUTE, now, (now-ts)//MINUTE)}
         at = F.confirmation(row, grid, asof=now) if short else confirm
         if at is not None:
-            done.append(route)
+            row["decision_ts"] = at
             if at != now:
-                rejected.append("missed_confirmation")
+                rejected.append((row, "missed_confirmation", None))
+            elif clock() >= now+MINUTE:
+                rejected.append((row, "late_scan", None))
             else:
-                order = prepare(row, grid, five, panels[str(now//Q*Q)], feed, now)
+                try:
+                    oi = interest_at(feed, symbol, now, clock) if short else {}
+                except DATA_ERRORS as exc:
+                    # Do not mark a failed observation as a completed signal.
+                    # Retries are confined to this minute; never backfill later.
+                    source.setdefault("failed", []).append(route)
+                    rejected.append((row, "oi_error", type(exc).__name__))
+                    continue
+                order = prepare(row, grid, five, panels[str(now//Q*Q)], oi, now)
                 if short and R.vote_label(order) == "unknown":
-                    rejected.append("missing_context")
+                    rejected.append((row, "missing_context", None))
                 elif R.skip_short(order):
-                    rejected.append("guard")
+                    rejected.append((row, "guard", None))
                 else:
                     orders.append(order)
+            done.append(route)
         elif prealerts and not source.get("alerted") and G.advance(row, grid, asof=now) == now:
             source["alerted"] = True
             alerts.append(row)
@@ -206,7 +278,7 @@ def due(state, now, *, prealerts=True):
         if now % FIVE == 0 or now >= source["signal_ts"]+WAIT:
             return True
         for route, *_ in source.get("watch", []):
-            if route in source.get("done", []):
+            if route in source.get("done", []) or route in source.get("failed", []):
                 continue
             if route == "fade_loss" or (prealerts and not source.get("alerted")):
                 return True
@@ -232,6 +304,12 @@ def tick(state, feed, now, *, clock=now_ms, prealerts=True):
             change = monitor(pos, feed, now)
         except DATA_ERRORS as exc:
             errors.append(f"{symbol} position: {exc}")
+            if now >= pos["entry_ts"]+HOLD:
+                # Never invent a P&L or let a missing archive block future signals.
+                pos["unresolved_ts"] = now
+                pos["unresolved_error"] = type(exc).__name__
+                state.setdefault("unresolved", []).append(active.pop(symbol))
+                record(state, "unresolved", pos, now)
             continue
         if change:
             record(state, change, pos, now)
@@ -243,26 +321,26 @@ def tick(state, feed, now, *, clock=now_ms, prealerts=True):
     for order in ordered:
         symbol = order["symbol"]
         if symbol in active or len(active) >= 4:
-            skip(state, "capacity")
+            skip(state, "capacity", order, now)
             track_entry(state, order, "capacity", feed, now)
             continue
         try:
             pos, status = open_candidate(order, feed, now, clock)
         except DATA_ERRORS as exc:
             errors.append(f"{symbol} opening: {exc}")
-            skip(state, "opening_error")
+            skip(state, "opening_error", order, now, type(exc).__name__)
             track_entry(state, order, "opening_error", feed, now)
             continue
         track_entry(state, order, status, feed, now)
         if pos is None:
-            skip(state, status)
+            skip(state, status, order, now)
         else:
             active[symbol] = pos
             record(state, "entry", pos, now)
 
     quarter = now//Q*Q
     panels = state["panels"]
-    state["queue"] = [s for s in state["queue"] if s["signal_ts"]+WAIT >= now]
+    expire(state, now, inclusive=False)
     if panel_due(state, now):
         started = clock()
         try:
@@ -283,19 +361,22 @@ def tick(state, feed, now, *, clock=now_ms, prealerts=True):
     if str(quarter) in panels:
         for source in state["queue"]:
             try:
-                orders, alerts, reasons = check_source(source, panels, feed, now, prealerts)
-                for reason in reasons:
-                    skip(state, reason)
+                orders, alerts, reasons = check_source(source, panels, feed, now, prealerts, clock)
+                for row, reason, detail in reasons:
+                    skip(state, reason, row, now, detail)
+                    if reason == "oi_error":
+                        errors.append(f"{row['symbol']} OI: {detail}")
                 if clock() >= now+MINUTE:
-                    if orders or alerts:
-                        skip(state, "late_scan")
+                    for row in orders+alerts:
+                        skip(state, "late_scan", row, now)
                     continue
                 for row in alerts:
                     record(state, "warning", row, now)
                 state["pending"].extend(orders)
             except DATA_ERRORS as exc:
                 errors.append(f"{source['symbol']} watch: {exc}")
-    state["queue"] = [s for s in state["queue"] if s["signal_ts"]+WAIT > now]
+                skip(state, "watch_error", source, now, type(exc).__name__)
+    expire(state, now, inclusive=True)
     state["last"] = now
     state["retry_after"] = feed.retry_after
     if errors or str(quarter) in panels:
@@ -310,6 +391,10 @@ def status(state):
     events = state.get("events", [])
     return dict(last_tick=state["last"], last_panel=panel.get("at"), symbols=panel.get("count"),
                 recent_entries=state.get("entry_checks", [])[-6:],
+                recent_skips=state.get("skip_log", [])[-10:],
+                expired_candidates=state.get("expired_candidates", 0),
+                unresolved=[r["symbol"] for r in state.get("unresolved", [])],
+                revised_opens=[r["symbol"] for r in state["positions"].values() if "opening_revision" in r],
                 output_events=len(events), queued_events=len(state["outbox"]),
                 last_output=events[-1].get("ready_ts") if events else None,
                 scan_ms=state.get("scan_ms") if panel else None, candidates=len(state["queue"]), pending=len(state["pending"]),
