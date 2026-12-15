@@ -6,6 +6,7 @@ from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
+from urllib.error import HTTPError
 
 import hermes_bn_paper as cli
 import paper_feed as P
@@ -155,15 +156,122 @@ class PaperTests(unittest.TestCase):
 
 
 class DataTests(unittest.TestCase):
+    def setUp(self):
+        self.at = T+2000
+        self.feed = P.PublicFeed()
+        self.row = [T, "100.1", None, None, None, None, T+M-1, "5"]
+        clock = patch.object(P, "now_ms", side_effect=lambda: self.at)
+        sleep = patch.object(P.time, "sleep", side_effect=self.advance)
+        clock.start()
+        self.sleep = sleep.start()
+        self.addCleanup(clock.stop)
+        self.addCleanup(sleep.stop)
+
+    def advance(self, seconds):
+        self.at += int(seconds*1000)
+
+    def attempts(self):
+        return [x["result"] for x in self.feed.opening_checks[SYM, T]["attempts"]]
+
     def test_opening_reads_only_the_scheduled_first_trade(self):
-        feed = P.PublicFeed()
-        row = [T, "100.1", None, None, None, None, T+M-1, "5"]
-        with patch.object(feed, "get", return_value=[row]):
-            self.assertEqual(feed.opening(SYM, T), 100.1)
-            row[7] = "0"
-            self.assertIsNone(feed.opening(SYM, T))
-            with self.assertRaises(ValueError):
-                feed.opening(SYM, T+M)
+        with patch.object(self.feed, "get", return_value=[self.row]) as get:
+            self.assertEqual(self.feed.opening(SYM, T), 100.1)
+            self.assertEqual(self.feed.opening(SYM, T), 100.1)
+            self.at += M
+            self.assertIsNone(self.feed.opening(SYM, T))
+            get.assert_called_once()
+        self.sleep.assert_not_called()
+        self.assertEqual(self.attempts(), ["ok"])
+
+    def test_opening_waits_for_exact_traded_minute(self):
+        previous = [T-M, "98", None, None, None, None, T-1, "200"]
+        zero = self.row[:-1]+["0"]
+        responses = [[], [previous], [previous, zero], [previous, self.row]]
+        with patch.object(self.feed, "get", side_effect=responses) as get:
+            self.assertEqual(self.feed.opening(SYM, T), 100.1)
+        self.assertEqual(self.attempts(), ["empty", "previous_minute", "zero_volume", "ok"])
+        self.assertEqual(get.call_args_list[0].kwargs["startTime"], T)
+        self.assertEqual([c.kwargs["endTime"] for c in get.call_args_list[1:]],
+                         [T+3000, T+5000, T+9000])
+        self.assertEqual(self.feed.budget.used, 4)
+
+    def test_opening_retries_only_transient_failures(self):
+        error = HTTPError(P.API, 503, "unavailable", {}, None)
+        with patch.object(self.feed, "get", side_effect=[TimeoutError(), error, [self.row]]):
+            self.assertEqual(self.feed.opening(SYM, T), 100.1)
+        self.assertEqual(self.attempts(), ["TimeoutError", "http_503", "ok"])
+
+    def test_opening_rejects_wrong_minute_and_invalid_volume(self):
+        for bad in ([T+M, 1, 1, 1, 1, 0, T+2*M-1, 1], self.row[:-1]+["nan"], [T]):
+            with patch.object(P.PublicFeed, "get", return_value=[bad]) as get:
+                with self.assertRaises(ValueError):
+                    P.PublicFeed().opening(SYM, T)
+                get.assert_called_once()
+        self.sleep.assert_not_called()
+
+    def test_opening_rate_limit_aborts_and_persists_cooldown(self):
+        error = HTTPError(P.API, 429, "limited", {"Retry-After": "180"}, None)
+        with patch.object(P, "urlopen", side_effect=error) as get:
+            with self.assertRaises(HTTPError):
+                self.feed.opening(SYM, T)
+            get.assert_called_once()
+        self.sleep.assert_not_called()
+        self.assertEqual(self.feed.retry_after, self.at+180000)
+        self.assertEqual(self.attempts(), ["http_429"])
+
+    def test_empty_opening_has_finite_retries(self):
+        with patch.object(self.feed, "get", return_value=[]):
+            self.assertIsNone(self.feed.opening(SYM, T))
+        self.assertEqual(self.attempts(), ["empty"]*4)
+        self.assertEqual(self.at, T+9000)
+
+    def test_late_start_never_sleeps_across_boundary(self):
+        self.at = T+M-400
+        with patch.object(self.feed, "get", return_value=[]) as get:
+            self.assertIsNone(self.feed.opening(SYM, T))
+            self.assertEqual(get.call_args.kwargs["timeout"], .4)
+        self.sleep.assert_not_called()
+        self.assertEqual(self.attempts(), ["empty"])
+
+    def test_retry_wait_is_bounded_even_early_in_the_minute(self):
+        def empty(*args, **kwargs):
+            self.advance(7)
+            return []
+        with patch.object(self.feed, "get", side_effect=empty) as get:
+            self.assertIsNone(self.feed.opening(SYM, T))
+            self.assertEqual(get.call_count, 2)
+        self.assertEqual(self.attempts(), ["empty", "deadline"])
+        self.assertEqual(self.at, T+2000+P.OPEN_WINDOW_MS)
+
+    def test_no_fill_if_network_crosses_deadline(self):
+        def slow(*args, **kwargs):
+            self.advance(1)
+            return [self.row]
+        self.at = T+M-400
+        with patch.object(self.feed, "get", side_effect=slow):
+            self.assertIsNone(self.feed.opening(SYM, T))
+        self.assertEqual(self.attempts(), ["deadline"])
+
+    def test_public_retry_to_single_alert_preserves_existing_state(self):
+        state = B.initial()
+        feed = Feed()
+        for minutes in [0, 5, 6]:
+            now = T+minutes*M
+            self.assertFalse(B.tick(state, feed, now, clock=lambda: now+2000))
+        state = json.loads(json.dumps(state))
+        at = T+7*M
+        self.at = at+2000
+        traded = bar(at, op=99.9)
+        with patch.object(self.feed, "get", side_effect=[[], [traded]]) as get, \
+                patch.object(self.feed, "book", return_value=None):
+            for _ in range(2):
+                self.assertFalse(B.tick(state, self.feed, at, clock=lambda: self.at))
+            self.assertEqual(get.call_count, 2)
+        self.assertEqual([e["kind"] for e in state["outbox"]], ["entry"])
+        self.assertEqual(state["positions"][SYM]["lag_ms"], 3000)
+        recent, = B.status(state)["recent_entries"]
+        self.assertEqual(recent["result"], "opened")
+        self.assertEqual(recent["attempts"], [dict(ms=2000, result="empty"), dict(ms=3000, result="ok")])
 
     def test_rate_limit_stops_new_requests(self):
         feed = P.PublicFeed()
@@ -188,5 +296,10 @@ class DataTests(unittest.TestCase):
                 cli.run(folder)
                 cli.run(folder)
             self.assertEqual(stream.getvalue().count("观察"), 1)
-            self.assertEqual(json.loads(path.read_text())["events"][0]["ready_delay_ms"], 2000)
+            saved = json.loads(path.read_text())
+            self.assertEqual(saved["events"][0]["ready_delay_ms"], 2000)
+            report = B.status(saved)
+            self.assertEqual(report["output_events"], 1)
+            self.assertEqual(report["queued_events"], 0)
+            self.assertEqual(report["last_output"], T+2000)
             connect.assert_not_called()

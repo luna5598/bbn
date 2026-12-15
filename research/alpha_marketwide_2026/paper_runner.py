@@ -113,6 +113,16 @@ def open_candidate(order, feed, now, clock):
     return position, "opened"
 
 
+def track_entry(state, order, result, feed, now):
+    """Keep a bounded diagnostic log separate from Telegram events and trade counts."""
+    symbol, at = order["symbol"], order["entry_ts"]
+    trace = {} if result in ("capacity", "late") else getattr(feed, "opening_checks", {}).get((symbol, at), {})
+    checks = state.setdefault("entry_checks", [])
+    checks.append(dict(symbol=symbol, entry_ts=at, scheduled_jst=stamp(at),
+                       tick_delay_ms=now-at, result=result, **trace))
+    del checks[:-20]
+
+
 def check_source(source, panels, feed, now, prealerts):
     """Refresh impulses on 5m closes, then check short triggers and optional early alerts."""
     ts, symbol = source["signal_ts"], source["symbol"]
@@ -234,13 +244,16 @@ def tick(state, feed, now, *, clock=now_ms, prealerts=True):
         symbol = order["symbol"]
         if symbol in active or len(active) >= 4:
             skip(state, "capacity")
+            track_entry(state, order, "capacity", feed, now)
             continue
         try:
             pos, status = open_candidate(order, feed, now, clock)
         except DATA_ERRORS as exc:
             errors.append(f"{symbol} opening: {exc}")
             skip(state, "opening_error")
+            track_entry(state, order, "opening_error", feed, now)
             continue
+        track_entry(state, order, status, feed, now)
         if pos is None:
             skip(state, status)
         else:
@@ -294,7 +307,11 @@ def status(state):
     trades = state["closed"]
     results = [p["outcome"]["R"] for p in trades]
     panel = state["panels"].get(str(state["last"]//Q*Q), {})
+    events = state.get("events", [])
     return dict(last_tick=state["last"], last_panel=panel.get("at"), symbols=panel.get("count"),
+                recent_entries=state.get("entry_checks", [])[-6:],
+                output_events=len(events), queued_events=len(state["outbox"]),
+                last_output=events[-1].get("ready_ts") if events else None,
                 scan_ms=state.get("scan_ms") if panel else None, candidates=len(state["queue"]), pending=len(state["pending"]),
                 positions=list(state["positions"]), closed=len(trades), wins=sum(v > 0 for v in results),
                 flat=results.count(0), losses=sum(v < 0 for v in results), total_R=sum(results),

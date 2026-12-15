@@ -1,6 +1,7 @@
 """Public USD-M observations for the Alpha paper runner. No signed API client."""
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
+from http.client import IncompleteRead
 import json
 from math import isfinite
 import ssl
@@ -22,6 +23,8 @@ from replay_entries import candidate_frames, rank_frames
 from snapshot_study import aggregate, listing
 
 OI_URL = "https://fapi.binance.com/futures/data/openInterestHist"
+OPEN_BACKOFF = (0, 1, 2, 4)  # seconds before each attempt, including the first
+OPEN_WINDOW_MS = 15_000
 DEPTH = 384  # 32 hours, including radar episode warm-up
 
 
@@ -66,6 +69,7 @@ class PublicFeed:
         self.abort = threading.Event()
         self.retry_after = 0
         self.cache = {}
+        self.opening_checks = {}
 
     def limited(self, status, headers):
         if status in (418, 429):
@@ -74,13 +78,13 @@ class PublicFeed:
             delay = int(wait) if wait.isdigit() else (900 if status == 418 else 60)
             self.retry_after = max(self.retry_after, now_ms()+max(60, delay)*1000)
 
-    def get(self, url, **params):
+    def get(self, url, *, timeout=12, **params):
         if self.abort.is_set():
             raise OSError("Market data requests paused")
         try:
             target = url+("?"+urlencode(params) if params else "")
             req = Request(target, headers={"User-Agent": "bbn-paper/1.0"})
-            with urlopen(req, timeout=12, context=self.tls) as response:
+            with urlopen(req, timeout=timeout, context=self.tls) as response:
                 return json.load(response)
         except HTTPError as exc:
             self.limited(exc.code, exc.headers)
@@ -167,20 +171,81 @@ class PublicFeed:
                 values[t] = amount
         return values
 
-    def opening(self, symbol, at):
-        # Only the first traded price is consumed. High, low and close are not final.
-        if not self.budget.acquire(1, self.abort):
+    def _sample_open(self, symbol, at, deadline, retry):
+        # Ask for the latest pair on retry, with a fresh end time. Never accept
+        # the previous candle, an aggregated trade, a quote or a later minute.
+        count = 2 if retry else 1
+        if not self.budget.acquire(count, self.abort):
             raise OSError("Paused")
-        data = self.get(API+"klines", symbol=symbol, interval="1m", startTime=at, limit=1)
+        sent = now_ms()
+        if not at <= sent < deadline:
+            return None, "deadline"
+        bounds = dict(endTime=sent) if retry else dict(startTime=at)
+        data = self.get(API+"klines", timeout=min(12, (deadline-sent)/1000),
+                        symbol=symbol, interval="1m", limit=count, **bounds)
+        if not isinstance(data, list) or len(data) > count:
+            raise ValueError("Invalid opening response")
         if not data:
-            return None
-        row = data[0]
-        price, volume = float(row[1]), float(row[7])
-        if int(row[0]) != at or int(row[6])+1 != at+MINUTE or not isfinite(price) or price <= 0:
+            return None, "empty"
+        row = data[-1]
+        if not isinstance(row, list) or len(row) < 8:
+            raise ValueError("Malformed opening candle")
+        start = int(row[0])
+        if start == at-MINUTE and int(row[6])+1 == at:
+            return None, "previous_minute"
+        if start != at or int(row[6])+1 != at+MINUTE:
             raise ValueError("Mismatched entry minute")
-        if not isfinite(volume) or volume <= 0:
+        volume = float(row[7])
+        if not isfinite(volume) or volume < 0:
+            raise ValueError("Invalid opening volume")
+        if volume == 0:
+            return None, "zero_volume"
+        price = float(row[1])
+        if not isfinite(price) or price <= 0:
+            raise ValueError("Invalid opening price")
+        return price, "ok"
+
+    def opening(self, symbol, at):
+        """Poll only the scheduled minute. Share its observation across same-symbol orders."""
+        start = now_ms()
+        if not at <= start < at+MINUTE:
             return None
-        return price
+        key = symbol, at
+        if key in self.opening_checks:
+            return self.opening_checks[key].get("price")
+        deadline = min(at+MINUTE, start+OPEN_WINDOW_MS)
+        trace = self.opening_checks[key] = dict(start_ms=start-at, attempts=[])
+        for index, delay in enumerate(OPEN_BACKOFF):
+            if self.abort.is_set() or self.retry_after:
+                raise OSError("Market data requests paused")
+            if now_ms()+delay*1000 >= deadline:
+                break
+            if delay:
+                time.sleep(delay)
+            if not at <= now_ms() < deadline:
+                break
+            try:
+                price, reason = self._sample_open(symbol, at, deadline, bool(delay))
+            except (OSError, IncompleteRead, json.JSONDecodeError) as exc:
+                reason = f"http_{exc.code}" if isinstance(exc, HTTPError) else type(exc).__name__
+                trace["attempts"].append(dict(ms=now_ms()-at, result=reason))
+                if (self.abort.is_set() or self.retry_after or
+                        isinstance(exc, HTTPError) and not 500 <= exc.code < 600):
+                    raise
+                if index+1 == len(OPEN_BACKOFF) or now_ms()+OPEN_BACKOFF[index+1]*1000 >= deadline:
+                    raise OSError("Entry market data unavailable: "+reason) from exc
+                continue
+            except (ValueError, TypeError, IndexError, KeyError, OverflowError):
+                trace["attempts"].append(dict(ms=now_ms()-at, result="invalid"))
+                raise
+            received = now_ms()
+            if received >= deadline:
+                price, reason = None, "deadline"
+            trace["attempts"].append(dict(ms=received-at, result=reason))
+            if price is not None:
+                trace["price"] = price
+                return price
+        return None
 
     def book(self, symbol):
         row = self.get(API+"ticker/bookTicker", symbol=symbol)
