@@ -6,6 +6,7 @@ from zoneinfo import ZoneInfo
 
 import entry_grade as G
 import first_move as F
+import lite_radar as L
 import radar_link
 import regime_check as R
 from first_move import FIVE, HOLD, MINUTE, Q, WAIT
@@ -308,7 +309,7 @@ def panel_due(state, now):
             (not failed["retried"] and now >= failed["at"]+FIVE and now % FIVE == 0))
 
 
-def due(state, now, *, prealerts=True):
+def due(state, now, *, prealerts=True, lite="off"):
     """A scheduler tick is not a scan. No API calls on idle minutes."""
     if now <= state["last"] or now < state["retry_after"]:
         return False
@@ -316,6 +317,8 @@ def due(state, now, *, prealerts=True):
         return True
     if str(now//Q*Q) not in state["panels"]:
         return False
+    if lite != "off" and L.due(state, now):
+        return True
     for source in state["queue"]:
         if now % FIVE == 0 or now >= source["signal_ts"]+WAIT:
             return True
@@ -339,6 +342,8 @@ def record(state, kind, row, at):
         item.update(side=row["side"], route=row["route"], decision_ts=row["decision_ts"],
                     line=row["line"], reference=row["opened"], invalidation=price(row, -1),
                     flow_share=flow_share(row))
+    if kind in ("entry", "watch_b") and state.get("lite_mode", "off") != "off":
+        L.annotate(item, row, state, stamp)
     state["outbox"].append(item)
 
 
@@ -354,13 +359,36 @@ def watch_candidates(rows, active, last, now):
             yield row
 
 
-def tick(state, feed, now, *, clock=now_ms, prealerts=True, watch_b=False):
+def lite_tick(state, feed, now, mode, clock):
+    info = state.setdefault("lite", dict(recent=[], last={}, count=0))
+    for row in info["recent"]:
+        if not row["at"] < now < row["quarter"]+Q or "fade_at" in row:
+            continue
+        remaining = min(3, (now+12_000-clock())/1000)
+        if remaining <= 0 or feed.retry_after:
+            break
+        try:
+            bars = bounded_call(remaining, feed.bars, row["symbol"], MINUTE, now, 1)
+            L.track(row, bars[-1], now)
+        except DATA_ERRORS as exc:
+            info["track_failures"] = info.get("track_failures", 0)+1
+            info["track_error"] = dict(at=now, symbol=row["symbol"], kind=type(exc).__name__)
+    if not feed.retry_after:
+        try:
+            L.scan(state, feed, now, mode, clock, stamp)
+        except DATA_ERRORS as exc:
+            info["failures"] = info.get("failures", 0)+1
+            info["error"] = dict(at=now, message=str(exc), kind=type(exc).__name__)
+
+
+def tick(state, feed, now, *, clock=now_ms, prealerts=True, watch_b=False, lite="off"):
     """Consume a single minute. Catch up exits, but never backfill missed entries."""
     if now % MINUTE:
         raise ValueError("Expected a minute boundary")
-    if not due(state, now, prealerts=prealerts):
+    if not due(state, now, prealerts=prealerts, lite=lite):
         return []
     state["watch_b_enabled"] = watch_b
+    state["lite_mode"] = lite
     errors = []
     active = state["positions"]
     for symbol, pos in list(active.items()):
@@ -423,6 +451,8 @@ def tick(state, feed, now, *, clock=now_ms, prealerts=True, watch_b=False):
             panels[str(quarter)] = latest
             state["scan_ms"] = clock()-started
             state["queue"].extend(dict(s) for s in latest["sources"])
+            if lite != "off" and "lite" in state:
+                L.resolve(state["lite"], latest)
             for k in list(panels):
                 if int(k) < quarter-WAIT:
                     del panels[k]
@@ -449,6 +479,9 @@ def tick(state, feed, now, *, clock=now_ms, prealerts=True, watch_b=False):
                 errors.append(f"{source['symbol']} watch: {exc}")
                 skip(state, "watch_error", source, now, type(exc).__name__)
     expire(state, now, inclusive=True)
+    if (lite != "off" and not errors and not state["outbox"] and not feed.retry_after
+            and L.due(state, now)):
+        lite_tick(state, feed, now, lite, clock)
     state["last"] = now
     state["retry_after"] = feed.retry_after
     if errors or str(quarter) in panels:
@@ -464,6 +497,7 @@ def status(state):
     linked = [e for e in events if "radar" in e]
     matches = [e for e in linked if "matched" in e["radar"].get("scans", {}).values()]
     return dict(last_tick=state["last"], last_panel=panel.get("at"), symbols=panel.get("count"),
+                lite_radar=L.status(state, stamp),
                 radar_contexts=len(linked), radar_matches=len(matches),
                 recent_radar=[dict(symbol=e["symbol"], kind=e["kind"], source_jst=stamp(e["radar"]["signal_ts"]),
                                    relation=e["radar"]["relation"], scans=e["radar"].get("scans", {}))

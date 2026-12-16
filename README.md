@@ -33,6 +33,9 @@ hermes cron create '16,46 * * * *' --name bbn-alpha --script bbn-alpha.sh --no-a
 希望多看一些已确认的信号时，给原任务加上 `--watch-b`，组合为 `--no-prealerts --watch-b`。
 满足主动成交条件的 B 级信号只供人工观察，不占模拟仓位，不发送后续止损或退出提醒。
 
+可选的[轻量异动雷达](research/alpha_marketwide_2026/LITE_RADAR.md)在两个完整扫描之间检查第 5 和第 10 分钟。
+给原任务加 `--lite-radar log` 可只做记录，改为 `--lite-radar notify` 才推送异动。默认关闭，不影响原策略分级。
+
 A 级入场和 B 级观察都会附带原始放量异动、主动成交变化和首价位置。若同机运行半小时扫描，
 新版会从 `BN_STATE_DIR`（默认 `~/.hermes/state/bbn`）读取已完成的 Alpha、全市场记录并标明同向或反向。
 见[关联条件和排查方法](research/alpha_marketwide_2026/PAPER.md#关联主扫描记录)。

@@ -19,6 +19,7 @@ except ImportError:
 from fetch_market import (API, ALPHA_URL, FIVE, H, Q, KlineBudget, alpha_online,
                           parse_bars, parse_tokens, resolve)
 from first_move import MINUTE, LIQUID, P, historical_identity
+from lite_radar import baseline
 from replay_entries import candidate_frames, rank_frames
 from snapshot_study import aggregate, listing
 
@@ -57,7 +58,7 @@ def retryable(exc):
     return isinstance(exc, (OSError, IncompleteRead, json.JSONDecodeError))
 
 
-def panel(history, at):
+def panel(history, at, *, lite=False):
     """Rank the same closed 15m and 1h frames as the offline replay."""
     if at % Q:
         raise ValueError("Panel must end on a quarter hour")
@@ -83,11 +84,15 @@ def panel(history, at):
         if src["side"] == "空" and src["change_24h_pct"] > -10:
             continue
         sources.append(dict(src, kind="radar" if src["side"] == "多" else "downside"))
-    return dict(at=at, count=len(history), rising=rising, atr=atr, sources=sources)
+    result = dict(at=at, count=len(history), rising=rising, atr=atr, sources=sources)
+    if lite:
+        result["lite_base"] = {s: baseline(market[s][1], market[s][3]) for s in atr}
+    return result
 
 
 class PublicFeed:
-    def __init__(self, workers=20):
+    def __init__(self, workers=20, *, lite=False):
+        self.lite = lite
         self.tls = ssl.create_default_context()
         self.workers = workers
         self.budget = KlineBudget()
@@ -152,10 +157,34 @@ class PublicFeed:
 
         with ThreadPoolExecutor(max_workers=self.workers) as pool:
             history = dict(pool.map(load, tasks))
-        return panel(history, at)
+        return panel(history, at, lite=self.lite)
 
-    async def fast_market(self, at):
-        # A shared connection pool only for the 15-minute public scan.
+    def lite_bars(self, symbols, at, count, deadline):
+        """Fetch only the closed five-minute bars since the quarter boundary."""
+        left = (deadline-now_ms())/1000
+        if left <= 0 or self.abort.is_set() or self.budget.used+len(symbols) > self.budget.limit:
+            raise TimeoutError("No lite scan budget")
+        if aiohttp is not None:
+            async def batch():
+                tasks = [(s, 0, 0, count) for s in symbols]
+                return await asyncio.wait_for(self.fast_market(at, partial=tasks), left)
+            try:
+                data = asyncio.run(batch())
+            except aiohttp.ClientError as exc:
+                raise OSError(str(exc)) from exc
+            return {symbol: bars for symbol, (_, bars) in data.items()}
+
+        def load(symbol):
+            remaining = (deadline-now_ms())/1000
+            if remaining <= 0 or self.abort.is_set():
+                raise TimeoutError("Late lite request")
+            return symbol, bounded_call(remaining, self.bars, symbol, FIVE, at, count)
+
+        with ThreadPoolExecutor(max_workers=self.workers) as pool:
+            return dict(pool.map(load, symbols))
+
+    async def fast_market(self, at, *, partial=None):
+        # Both scans share connections within each batch.
         gate = asyncio.Semaphore(self.workers)
         timeout = aiohttp.ClientTimeout(total=30, sock_read=12)
         async with aiohttp.ClientSession(timeout=timeout, trust_env=True) as session:
@@ -168,10 +197,12 @@ class PublicFeed:
                         response.raise_for_status()
                         return json.loads(await response.read())
 
-            exchange, alpha = await asyncio.gather(get(API+"exchangeInfo"), get(ALPHA_URL))
-            tasks = self.tasks(exchange, alpha, at)
-            if len(tasks)*2 > self.budget.limit-self.budget.used:
-                raise ValueError("Alpha scan exceeds weight budget")
+            tasks = partial
+            if tasks is None:
+                exchange, alpha = await asyncio.gather(get(API+"exchangeInfo"), get(ALPHA_URL))
+                tasks = self.tasks(exchange, alpha, at)
+                if len(tasks)*2 > self.budget.limit-self.budget.used:
+                    raise ValueError("Alpha scan exceeds weight budget")
 
             async def load(task):
                 sym, onboard, listed, count = task
@@ -182,7 +213,7 @@ class PublicFeed:
                 return sym, (listed, parse_bars(raw, FIVE, at, onboard=onboard, minimum=count))
 
             data = await asyncio.gather(*(load(t) for t in tasks))
-            return panel(dict(data), at)
+            return dict(data) if partial is not None else panel(dict(data), at, lite=self.lite)
 
     def interest(self, symbol, end):
         data = self.get(OI_URL, timeout=4, symbol=symbol, period="5m", endTime=end, limit=14)
