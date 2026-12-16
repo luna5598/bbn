@@ -13,6 +13,8 @@ from paper_feed import bounded_call, now_ms, retryable
 DATA_ERRORS = (ValueError, OSError, KeyError, TypeError, IndexError, OverflowError, IncompleteRead)
 OI_BACKOFF = (0, 1, 2)
 SKIP_HISTORY = 1000
+WATCH_SHARE = .60
+WATCH_COOLDOWN = 30*MINUTE
 ROUTE = {"fade_loss": "买盘转弱后跌回", "fade_reclaim": "卖盘转弱后收复", "weak_retest": "弱市缩量回踩"}
 EXIT = {"initial": "初始止损", "cost": "保本退出", "lock": "锁利退出", "hold": "持仓到期", "gap_stop": "跳空退出"}
 
@@ -31,6 +33,32 @@ def stamp(at):
     return datetime.fromtimestamp(at/1000, ZoneInfo("Asia/Tokyo")).strftime("%m-%d %H:%M")
 
 
+def flow_share(row):
+    """Directional taker quote fraction over five closed minutes at confirmation."""
+    buy = row["context"]["buy"]
+    if buy is None or not 0 <= buy <= 1:
+        return None
+    return buy if row["side"] == "多" else 1-buy
+
+
+def context_note(row):
+    share = flow_share(row)
+    flow = "主动买入" if row["side"] == "多" else "主动卖出"
+    line = row["line"]
+    note = f"确认线 {line:.9g}"
+    if share is not None:
+        note += f" · 确认前5分钟{flow} {share:.1%}"
+    if row["side"] == "多" and row["opened"] <= line:
+        note += " · 首价已回落至确认线或下方"
+    if row["side"] == "空" and row["opened"] >= line:
+        note += " · 首价已反弹至确认线或上方"
+    c = row["context"]
+    if c["price_pct"] is not None and c["oi_pct"] is not None:
+        note += (f"\n截至 {stamp(c['lagged_ts'])} JST 的1小时变化"
+                 f" · 价格 {c['price_pct']:+.2f}% · 持仓量 {c['oi_pct']:+.2f}%")
+    return note
+
+
 def render(event):
     r, kind = event["row"], event["kind"]
     title = f"模拟{r['side']}｜{r['symbol']}｜"
@@ -38,6 +66,12 @@ def render(event):
         return title+"持仓到期，行情缺失，已释放模拟仓位，盈亏待核对"
     if kind == "warning":
         return title+f"提前预警 · {ROUTE[r['route']]}\n观察线 {r['line']:.9g}，等待确认"
+    if kind == "watch_b":
+        reason = "止损距离超过 1 ATR" if r["side"] == "空" else "末分钟未同时收阳并突破前一分钟高点"
+        return (f"B 级观察｜偏{r['side']}｜{r['symbol']}｜{ROUTE[r['route']]}\n"
+                f"确认 {stamp(r['decision_ts'])} JST · 参考首价 {r['opened']:.9g}"
+                f" · 失效参考 {price(r, -1):.9g}\n{context_note(r)}\n"
+                f"{reason} · 仅供人工判断，不计入模拟仓位")
     if kind == "entry":
         quote = r.get("book")
         ref = "无新鲜盘口"
@@ -149,7 +183,8 @@ def prepare(row, grid, five, panel, oi, now):
     return dict(row, decision_ts=now, entry_ts=now+MINUTE, context=c, past=past)
 
 
-def open_candidate(order, feed, now, clock):
+def assess_candidate(order, feed, now, clock):
+    """Return an assessed signal. Only the explicit 'opened' result may enter the ledger."""
     if order["entry_ts"] != now or clock() >= now+MINUTE:
         return None, "late"
     symbol = order["symbol"]
@@ -164,9 +199,9 @@ def open_candidate(order, feed, now, clock):
         return None, status
     position = dict(order, opened=opened, risk=risk, stop=-1., observed_ts=seen, lag_ms=seen-now)
     del position["past"]
-    if G.grade(position, order["states"][str(at//Q*Q)], grid) != "A":
-        return None, "grade_b"
-    position["grade"] = "A"
+    position["grade"] = G.grade(position, order["states"][str(at//Q*Q)], grid)
+    if position["grade"] != "A":
+        return position, "grade_b"
     try:
         position["book"] = feed.book(symbol)
     except DATA_ERRORS:
@@ -288,15 +323,35 @@ def due(state, now, *, prealerts=True):
 def record(state, kind, row, at):
     event = dict(kind=kind, row=row)
     event_at = row["exit_ts"] if kind == "exit" else at
-    state["outbox"].append(dict(kind=kind, at=event_at, symbol=row["symbol"], text=render(event)))
+    item = dict(kind=kind, at=event_at, symbol=row["symbol"], text=render(event))
+    if kind == "entry" and state.get("watch_b_enabled"):
+        item["text"] += "\n"+context_note(row)
+    if kind == "watch_b":
+        item.update(side=row["side"], route=row["route"], decision_ts=row["decision_ts"],
+                    line=row["line"], reference=row["opened"], invalidation=price(row, -1),
+                    flow_share=flow_share(row))
+    state["outbox"].append(item)
 
 
-def tick(state, feed, now, *, clock=now_ms, prealerts=True):
+def watch_candidates(rows, active, last, now):
+    """Run after every A decision. Cooldown applies only to B observations."""
+    for row in rows:
+        symbol = row["symbol"]
+        if symbol in active or (symbol in last and now-last[symbol] < WATCH_COOLDOWN):
+            continue
+        share = flow_share(row)
+        if row["grade"] == "B" and share is not None and share >= WATCH_SHARE:
+            last[symbol] = now
+            yield row
+
+
+def tick(state, feed, now, *, clock=now_ms, prealerts=True, watch_b=False):
     """Consume a single minute. Catch up exits, but never backfill missed entries."""
     if now % MINUTE:
         raise ValueError("Expected a minute boundary")
     if not due(state, now, prealerts=prealerts):
         return []
+    state["watch_b_enabled"] = watch_b
     errors = []
     active = state["positions"]
     for symbol, pos in list(active.items()):
@@ -318,6 +373,7 @@ def tick(state, feed, now, *, clock=now_ms, prealerts=True):
 
     ordered = sorted(state["pending"], key=lambda r: (r["order"], r["symbol"], r["signal_ts"], r["route"]))
     state["pending"] = []
+    observations = []
     for order in ordered:
         symbol = order["symbol"]
         if symbol in active or len(active) >= 4:
@@ -325,18 +381,25 @@ def tick(state, feed, now, *, clock=now_ms, prealerts=True):
             track_entry(state, order, "capacity", feed, now)
             continue
         try:
-            pos, status = open_candidate(order, feed, now, clock)
+            pos, status = assess_candidate(order, feed, now, clock)
         except DATA_ERRORS as exc:
             errors.append(f"{symbol} opening: {exc}")
             skip(state, "opening_error", order, now, type(exc).__name__)
             track_entry(state, order, "opening_error", feed, now)
             continue
         track_entry(state, order, status, feed, now)
-        if pos is None:
-            skip(state, status, order, now)
-        else:
+        if status == "opened":
             active[symbol] = pos
             record(state, "entry", pos, now)
+        else:
+            skip(state, status, order, now)
+            if watch_b and status == "grade_b":
+                observations.append(pos)
+
+    if observations:
+        last = state.setdefault("watch_b_last", {})
+        for row in watch_candidates(observations, active, last, now):
+            record(state, "watch_b", row, now)
 
     quarter = now//Q*Q
     panels = state["panels"]
@@ -390,6 +453,9 @@ def status(state):
     panel = state["panels"].get(str(state["last"]//Q*Q), {})
     events = state.get("events", [])
     return dict(last_tick=state["last"], last_panel=panel.get("at"), symbols=panel.get("count"),
+                watch_b_enabled=state.get("watch_b_enabled", False),
+                watch_b_output=sum(e["kind"] == "watch_b" for e in events),
+                watch_b_expired=state.get("watch_b_expired", 0),
                 recent_entries=state.get("entry_checks", [])[-6:],
                 recent_skips=state.get("skip_log", [])[-10:],
                 expired_candidates=state.get("expired_candidates", 0),

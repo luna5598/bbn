@@ -27,8 +27,23 @@ def emit(path, state):
     if not state["outbox"]:
         return False
     ready = now_ms()
+    # A recovered B observation is no longer actionable after its reference minute.
+    fresh = []
+    for item in state["outbox"]:
+        if item["kind"] == "watch_b" and ready >= item["at"]+MINUTE:
+            state["watch_b_expired"] = state.get("watch_b_expired", 0)+1
+            last = state.get("watch_b_last", {})
+            if last.get(item["symbol"]) == item["at"]:
+                del last[item["symbol"]]
+        else:
+            fresh.append(item)
+    state["outbox"] = fresh
+    if not fresh:
+        save(path, state)
+        return False
     label = datetime.fromtimestamp(ready/1000, ZoneInfo("Asia/Tokyo")).strftime("%m-%d %H:%M:%S")
-    lines = [f"BBN Alpha 模拟盘 · {label} JST"]
+    channel = "人工观察" if all(e["kind"] == "watch_b" for e in fresh) else "模拟盘"
+    lines = [f"BBN Alpha {channel} · {label} JST"]
     for item in state["outbox"]:
         item["ready_ts"] = ready
         item["ready_delay_ms"] = ready-item["at"]
@@ -74,14 +89,14 @@ def claim(path, directory, at):
     return True
 
 
-def process(path, state, at, prealerts):
+def process(path, state, at, prealerts, watch_b):
     emitted = emit(path, state)
     if not due(state, at, prealerts=prealerts):
         return
     # Allow a just-closed candle to become available. Never shift the signal clock.
     time.sleep(max(0, (at+2000-now_ms())/1000))
     configure_proxy()
-    errors = tick(state, PublicFeed(), at, prealerts=prealerts)
+    errors = tick(state, PublicFeed(), at, prealerts=prealerts, watch_b=watch_b)
     save(path, state)
     emitted = emit(path, state) or emitted
     if errors:
@@ -92,7 +107,7 @@ def process(path, state, at, prealerts):
             return 1
 
 
-def run(directory, *, prealerts=True, report=False, skips=False, isolated=False):
+def run(directory, *, prealerts=True, watch_b=False, report=False, skips=False, isolated=False):
     directory = directory.expanduser().resolve()
     directory.mkdir(exist_ok=True, parents=True)
     path = directory/"paper.json"
@@ -122,7 +137,7 @@ def run(directory, *, prealerts=True, report=False, skips=False, isolated=False)
                 return
             at = now_ms()//MINUTE*MINUTE
             if claim(lease, directory, at):
-                return process(path, state, at, prealerts)
+                return process(path, state, at, prealerts, watch_b)
 
 
 def main():
@@ -132,13 +147,15 @@ def main():
     reports.add_argument("--status", action="store_true", help="Show local stats without fetching or sending")
     reports.add_argument("--skips", action="store_true", help="Print retained skip records as JSON Lines")
     parser.add_argument("--isolated", action="store_true", help="Run a separate test ledger with explicit --state")
-    parser.add_argument("--no-prealerts", action="store_true", help="Only emit simulated opens, stop changes and exits")
+    parser.add_argument("--no-prealerts", action="store_true", help="Disable unconfirmed early alerts")
+    parser.add_argument("--watch-b", action="store_true",
+                        help="Show confirmed B signals with >=60%% directional taker flow for manual review only")
     args = parser.parse_args()
     default = Path(os.environ.get("BN_PAPER_DIR", scheduler_root()/"alpha-paper"))
     if args.isolated and (not args.state or args.state.expanduser().resolve() == default.expanduser().resolve()):
         parser.error("--isolated requires a separate test directory via --state")
     try:
-        return run(args.state or default, prealerts=not args.no_prealerts, report=args.status,
+        return run(args.state or default, prealerts=not args.no_prealerts, watch_b=args.watch_b, report=args.status,
                    skips=args.skips, isolated=args.isolated)
     except (OSError, ValueError, KeyError, TypeError) as exc:
         print(f"BBN 模拟盘运行失败 | {exc}", file=sys.stderr)
