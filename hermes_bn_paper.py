@@ -2,6 +2,7 @@
 """One idempotent Alpha paper tick. Only new notifications go to Hermes stdout."""
 import argparse
 from contextlib import contextmanager
+from dataclasses import fields
 from datetime import datetime
 import fcntl
 import json
@@ -16,6 +17,7 @@ from hermes_bn_marketwide import configure_proxy
 from paper_feed import PublicFeed, now_ms
 from paper_runner import MINUTE, due, initial, status, tick
 from radar_link import link_alerts
+from risk_guide import RiskGuide
 
 
 def save(path, state):
@@ -24,13 +26,20 @@ def save(path, state):
     tmp.replace(path)
 
 
-def emit(path, state):
+def emit(path, state, *, restart=None):
     if not state["outbox"]:
         return False
     ready = now_ms()
-    # A recovered B observation is no longer actionable after its reference minute.
+    # Manual observations expire at the end of their reference minute.
     fresh = []
     for item in state["outbox"]:
+        if item["kind"] == "restart":
+            mode = state.get("restart_mode") if restart is None else restart
+            if ready >= item["at"]+MINUTE or mode != "notify":
+                info = state.setdefault("restart", {"recent": []})
+                key = "expired" if ready >= item["at"]+MINUTE else "suppressed"
+                info[key] = info.get(key, 0)+1
+                continue
         if item["kind"] == "lite" and ready >= item["at"]+MINUTE:
             info = state.setdefault("lite", {})
             info["expired"] = info.get("expired", 0)+1
@@ -47,7 +56,7 @@ def emit(path, state):
         save(path, state)
         return False
     label = datetime.fromtimestamp(ready/1000, ZoneInfo("Asia/Tokyo")).strftime("%m-%d %H:%M:%S")
-    channel = "人工观察" if all(e["kind"] in ("watch_b", "lite") for e in fresh) else "模拟盘"
+    channel = "人工观察" if all(e["kind"] in ("watch_b", "lite", "restart") for e in fresh) else "模拟盘"
     lines = [f"BBN Alpha {channel} · {label} JST"]
     for item in state["outbox"]:
         item["ready_ts"] = ready
@@ -94,15 +103,15 @@ def claim(path, directory, at):
     return True
 
 
-def process(path, state, at, prealerts, watch_b, market_root, lite):
-    emitted = emit(path, state)
-    if not due(state, at, prealerts=prealerts, lite=lite):
+def process(path, state, at, prealerts, watch_b, market_root, lite, restart="off", guide=None):
+    emitted = emit(path, state, restart=restart)
+    if not due(state, at, prealerts=prealerts, lite=lite, restart=restart):
         return
     # Allow a just-closed candle to become available. Never shift the signal clock.
     time.sleep(max(0, (at+2000-now_ms())/1000))
     configure_proxy()
     errors = tick(state, PublicFeed(lite=lite != "off"), at, prealerts=prealerts,
-                  watch_b=watch_b, lite=lite)
+                  watch_b=watch_b, lite=lite, restart=restart, guide=guide)
     link_alerts(state["outbox"], market_root)
     save(path, state)
     emitted = emit(path, state) or emitted
@@ -114,7 +123,8 @@ def process(path, state, at, prealerts, watch_b, market_root, lite):
             return 1
 
 
-def run(directory, *, prealerts=True, watch_b=False, report=False, skips=False, isolated=False, lite="off"):
+def run(directory, *, prealerts=True, watch_b=False, report=False, skips=False, isolated=False, lite="off",
+        restart="off", guide=None):
     directory = directory.expanduser().resolve()
     directory.mkdir(exist_ok=True, parents=True)
     path = directory/"paper.json"
@@ -145,7 +155,7 @@ def run(directory, *, prealerts=True, watch_b=False, report=False, skips=False, 
             at = now_ms()//MINUTE*MINUTE
             if claim(lease, directory, at):
                 market_root = directory if isolated else Path(os.environ.get("BN_STATE_DIR", root))
-                return process(path, state, at, prealerts, watch_b, market_root, lite)
+                return process(path, state, at, prealerts, watch_b, market_root, lite, restart, guide)
 
 
 def main():
@@ -160,13 +170,32 @@ def main():
                         help="Show confirmed B signals with >=60%% directional taker flow for manual review only")
     parser.add_argument("--lite-radar", choices=("off", "log", "notify"), default="off",
                         help="Optional early five-minute observations. Log locally or notify for manual review.")
+    parser.add_argument("--restart-watch", choices=("off", "log", "notify"), default="off",
+                        help="Watch prior-day JST pullbacks near yesterday's high. No orders.")
+    group = parser.add_argument_group("Manual USDT price references (never changes paper stops)")
+    group.add_argument("--risk-guide", action="store_true", help="Show examples on A/B messages")
+    group.add_argument("--margin-u", type=float, help="Example margin (default 250)")
+    group.add_argument("--leverage", type=float, help="Example leverage (default 5)")
+    group.add_argument("--risk-u", type=float, help="Loss budget to compare with signal risk (default 75)")
+    group.add_argument("--breakeven-u", type=float, help="Profit to move stop to cost (default 25)")
+    group.add_argument("--lock-trigger-u", type=float, help="Profit to start locking gains (default 100)")
+    group.add_argument("--lock-u", type=float, help="Profit to protect (default 50)")
+    group.add_argument("--reduce-u", type=float, help="Consider reducing above this profit (default 200)")
     args = parser.parse_args()
+    settings = {f.name: getattr(args, f.name) for f in fields(RiskGuide) if getattr(args, f.name) is not None}
+    if settings and not args.risk_guide:
+        parser.error("Manual USDT settings require --risk-guide")
+    try:
+        guide = RiskGuide(**settings) if args.risk_guide else None
+    except ValueError as exc:
+        parser.error(str(exc))
     default = Path(os.environ.get("BN_PAPER_DIR", scheduler_root()/"alpha-paper"))
     if args.isolated and (not args.state or args.state.expanduser().resolve() == default.expanduser().resolve()):
         parser.error("--isolated requires a separate test directory via --state")
     try:
         return run(args.state or default, prealerts=not args.no_prealerts, watch_b=args.watch_b, report=args.status,
-                   skips=args.skips, isolated=args.isolated, lite=args.lite_radar)
+                   skips=args.skips, isolated=args.isolated, lite=args.lite_radar,
+                   restart=args.restart_watch, guide=guide)
     except (OSError, ValueError, KeyError, TypeError) as exc:
         print(f"BBN 模拟盘运行失败 | {exc}", file=sys.stderr)
         return 1

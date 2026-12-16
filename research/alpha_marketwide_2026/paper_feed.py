@@ -100,6 +100,7 @@ class PublicFeed:
         self.retry_after = 0
         self.cache = {}
         self.opening_checks = {}
+        self.history = {}
 
     def limited(self, status, headers):
         if status in (418, 429):
@@ -157,12 +158,18 @@ class PublicFeed:
 
         with ThreadPoolExecutor(max_workers=self.workers) as pool:
             history = dict(pool.map(load, tasks))
-        return panel(history, at, lite=self.lite)
+        return self.complete_panel(history, at)
+
+    def complete_panel(self, history, at):
+        result = panel(history, at, lite=self.lite)
+        self.history = history  # Reuse validated candles within this tick, never in the ledger.
+        return result
 
     def lite_bars(self, symbols, at, count, deadline):
-        """Fetch only the closed five-minute bars since the quarter boundary."""
+        """Bound a batch of closed five-minute bars, including optional prior-day history."""
         left = (deadline-now_ms())/1000
-        if left <= 0 or self.abort.is_set() or self.budget.used+len(symbols) > self.budget.limit:
+        weight = len(symbols)*(1 if count < 100 else 2)
+        if not 1 <= count <= 499 or left <= 0 or self.abort.is_set() or self.budget.used+weight > self.budget.limit:
             raise TimeoutError("No lite scan budget")
         if aiohttp is not None:
             async def batch():
@@ -170,7 +177,7 @@ class PublicFeed:
                 return await asyncio.wait_for(self.fast_market(at, partial=tasks), left)
             try:
                 data = asyncio.run(batch())
-            except aiohttp.ClientError as exc:
+            except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
                 raise OSError(str(exc)) from exc
             return {symbol: bars for symbol, (_, bars) in data.items()}
 
@@ -213,7 +220,7 @@ class PublicFeed:
                 return sym, (listed, parse_bars(raw, FIVE, at, onboard=onboard, minimum=count))
 
             data = await asyncio.gather(*(load(t) for t in tasks))
-            return dict(data) if partial is not None else panel(dict(data), at, lite=self.lite)
+            return dict(data) if partial is not None else self.complete_panel(dict(data), at)
 
     def interest(self, symbol, end):
         data = self.get(OI_URL, timeout=4, symbol=symbol, period="5m", endTime=end, limit=14)

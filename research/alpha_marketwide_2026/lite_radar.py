@@ -109,7 +109,7 @@ def scan(state, feed, now, mode, clock, stamp):
     pick = select([r for r in rows if r], lite["last"])
     lite["completed"] = lite.get("completed", 0)+1
     if not pick:
-        return
+        return data
     lite["last"][pick["symbol"]] = now
     lite["count"] += 1
     lite["selected"] = lite.get("selected", 0)+1
@@ -119,6 +119,7 @@ def scan(state, feed, now, mode, clock, stamp):
     if mode == "notify":
         state["outbox"].append(dict(kind="lite", at=now, symbol=pick["symbol"],
                                     text=render(pick, stamp), observation=pick.copy()))
+    return data
 
 
 def resolve(lite, panel):

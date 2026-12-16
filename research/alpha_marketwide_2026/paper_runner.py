@@ -1,4 +1,5 @@
 """Causal Alpha paper trading. A tick takes one closed-minute boundary in UTC ms."""
+from dataclasses import asdict
 from datetime import datetime
 from http.client import IncompleteRead
 import time
@@ -9,6 +10,7 @@ import first_move as F
 import lite_radar as L
 import radar_link
 import regime_check as R
+import restart_watch as W
 from first_move import FIVE, HOLD, MINUTE, Q, WAIT
 from paper_feed import bounded_call, now_ms, retryable
 
@@ -309,7 +311,7 @@ def panel_due(state, now):
             (not failed["retried"] and now >= failed["at"]+FIVE and now % FIVE == 0))
 
 
-def due(state, now, *, prealerts=True, lite="off"):
+def due(state, now, *, prealerts=True, lite="off", restart="off"):
     """A scheduler tick is not a scan. No API calls on idle minutes."""
     if now <= state["last"] or now < state["retry_after"]:
         return False
@@ -318,6 +320,8 @@ def due(state, now, *, prealerts=True, lite="off"):
     if str(now//Q*Q) not in state["panels"]:
         return False
     if lite != "off" and L.due(state, now):
+        return True
+    if restart != "off" and W.due(state, now):
         return True
     for source in state["queue"]:
         if now % FIVE == 0 or now >= source["signal_ts"]+WAIT:
@@ -330,7 +334,7 @@ def due(state, now, *, prealerts=True, lite="off"):
     return False
 
 
-def record(state, kind, row, at):
+def record(state, kind, row, at, guide=None):
     event = dict(kind=kind, row=row)
     event_at = row["exit_ts"] if kind == "exit" else at
     item = dict(kind=kind, at=event_at, symbol=row["symbol"], text=render(event))
@@ -344,6 +348,11 @@ def record(state, kind, row, at):
                     flow_share=flow_share(row))
     if kind in ("entry", "watch_b") and state.get("lite_mode", "off") != "off":
         L.annotate(item, row, state, stamp)
+    if kind in ("entry", "watch_b"):
+        if state.get("restart_mode", "off") != "off":
+            W.annotate(item, row, state)
+        if guide:
+            guide.annotate(item, row)
     state["outbox"].append(item)
 
 
@@ -375,20 +384,36 @@ def lite_tick(state, feed, now, mode, clock):
             info["track_error"] = dict(at=now, symbol=row["symbol"], kind=type(exc).__name__)
     if not feed.retry_after:
         try:
-            L.scan(state, feed, now, mode, clock, stamp)
+            return L.scan(state, feed, now, mode, clock, stamp)
         except DATA_ERRORS as exc:
             info["failures"] = info.get("failures", 0)+1
             info["error"] = dict(at=now, message=str(exc), kind=type(exc).__name__)
 
 
-def tick(state, feed, now, *, clock=now_ms, prealerts=True, watch_b=False, lite="off"):
+def restart_tick(state, feed, now, clock, history, shared, idle):
+    try:
+        if history:
+            W.refresh(state, history, now//Q*Q, now)
+        W.freeze(state, now)
+        if W.due(state, now) and not feed.retry_after:
+            W.scan(state, feed, now, clock, shared, idle and not state["pending"])
+    except DATA_ERRORS as exc:
+        info = state.setdefault("restart", {"recent": []})
+        info["failures"] = info.get("failures", 0)+1
+        info["error"] = dict(at=now, message=str(exc), kind=type(exc).__name__)
+
+
+def tick(state, feed, now, *, clock=now_ms, prealerts=True, watch_b=False, lite="off",
+         restart="off", guide=None):
     """Consume a single minute. Catch up exits, but never backfill missed entries."""
     if now % MINUTE:
         raise ValueError("Expected a minute boundary")
-    if not due(state, now, prealerts=prealerts, lite=lite):
+    if not due(state, now, prealerts=prealerts, lite=lite, restart=restart):
         return []
     state["watch_b_enabled"] = watch_b
     state["lite_mode"] = lite
+    state["restart_mode"] = restart
+    state["risk_guide"] = asdict(guide) if guide else None
     errors = []
     active = state["positions"]
     for symbol, pos in list(active.items()):
@@ -427,7 +452,7 @@ def tick(state, feed, now, *, clock=now_ms, prealerts=True, watch_b=False, lite=
         track_entry(state, order, status, feed, now)
         if status == "opened":
             active[symbol] = pos
-            record(state, "entry", pos, now)
+            record(state, "entry", pos, now, guide)
         else:
             skip(state, status, order, now)
             if watch_b and status == "grade_b":
@@ -436,10 +461,11 @@ def tick(state, feed, now, *, clock=now_ms, prealerts=True, watch_b=False, lite=
     if observations:
         last = state.setdefault("watch_b_last", {})
         for row in watch_candidates(observations, active, last, now):
-            record(state, "watch_b", row, now)
+            record(state, "watch_b", row, now, guide)
 
     quarter = now//Q*Q
     panels = state["panels"]
+    history = None
     expire(state, now, inclusive=False)
     if panel_due(state, now):
         started = clock()
@@ -449,6 +475,8 @@ def tick(state, feed, now, *, clock=now_ms, prealerts=True, watch_b=False, lite=
                 raise ValueError("Market cutoff mismatch")
             state.pop("panel_failure", None)
             panels[str(quarter)] = latest
+            if restart != "off":
+                history = getattr(feed, "history", None)
             state["scan_ms"] = clock()-started
             state["queue"].extend(dict(s) for s in latest["sources"])
             if lite != "off" and "lite" in state:
@@ -478,10 +506,13 @@ def tick(state, feed, now, *, clock=now_ms, prealerts=True, watch_b=False, lite=
             except DATA_ERRORS as exc:
                 errors.append(f"{source['symbol']} watch: {exc}")
                 skip(state, "watch_error", source, now, type(exc).__name__)
-    expire(state, now, inclusive=True)
+    shared = None
     if (lite != "off" and not errors and not state["outbox"] and not feed.retry_after
             and L.due(state, now)):
-        lite_tick(state, feed, now, lite, clock)
+        shared = lite_tick(state, feed, now, lite, clock)
+    if restart != "off" and str(quarter) in panels:
+        restart_tick(state, feed, now, clock, history, shared, not errors and not state["outbox"])
+    expire(state, now, inclusive=True)
     state["last"] = now
     state["retry_after"] = feed.retry_after
     if errors or str(quarter) in panels:
@@ -498,6 +529,7 @@ def status(state):
     matches = [e for e in linked if "matched" in e["radar"].get("scans", {}).values()]
     return dict(last_tick=state["last"], last_panel=panel.get("at"), symbols=panel.get("count"),
                 lite_radar=L.status(state, stamp),
+                restart_watch=W.status(state, stamp), risk_guide=state.get("risk_guide"),
                 radar_contexts=len(linked), radar_matches=len(matches),
                 recent_radar=[dict(symbol=e["symbol"], kind=e["kind"], source_jst=stamp(e["radar"]["signal_ts"]),
                                    relation=e["radar"]["relation"], scans=e["radar"].get("scans", {}))

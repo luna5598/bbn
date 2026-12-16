@@ -36,6 +36,10 @@ hermes cron create '16,46 * * * *' --name bbn-alpha --script bbn-alpha.sh --no-a
 可选的[轻量异动雷达](research/alpha_marketwide_2026/LITE_RADAR.md)在两个完整扫描之间检查第 5 和第 10 分钟。
 给原任务加 `--lite-radar log` 可只做记录，改为 `--lite-radar notify` 才推送异动。默认关闭，不影响原策略分级。
 
+可选的[二次启动观察与仓位参考](research/alpha_marketwide_2026/RESTART_WATCH.md)也沿用原任务。
+`--restart-watch notify` 在昨日冲高回调、今天放量靠近昨高时提醒，并为符合昨日形态的 A/B 信号附上趋势背景。
+`--risk-guide` 按 250U 保证金、5X 杠杆示例换算 A/B 的止损风险与手动保护价。两项均默认关闭，不下单。
+
 A 级入场和 B 级观察都会附带原始放量异动、主动成交变化和首价位置。若同机运行半小时扫描，
 新版会从 `BN_STATE_DIR`（默认 `~/.hermes/state/bbn`）读取已完成的 Alpha、全市场记录并标明同向或反向。
 见[关联条件和排查方法](research/alpha_marketwide_2026/PAPER.md#关联主扫描记录)。
