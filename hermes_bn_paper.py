@@ -15,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent/"research/alpha_marketwid
 from hermes_bn_marketwide import configure_proxy
 from paper_feed import PublicFeed, now_ms
 from paper_runner import MINUTE, due, initial, status, tick
+from radar_link import link_alerts
 
 
 def save(path, state):
@@ -89,7 +90,7 @@ def claim(path, directory, at):
     return True
 
 
-def process(path, state, at, prealerts, watch_b):
+def process(path, state, at, prealerts, watch_b, market_root):
     emitted = emit(path, state)
     if not due(state, at, prealerts=prealerts):
         return
@@ -97,6 +98,7 @@ def process(path, state, at, prealerts, watch_b):
     time.sleep(max(0, (at+2000-now_ms())/1000))
     configure_proxy()
     errors = tick(state, PublicFeed(), at, prealerts=prealerts, watch_b=watch_b)
+    link_alerts(state["outbox"], market_root)
     save(path, state)
     emitted = emit(path, state) or emitted
     if errors:
@@ -137,7 +139,8 @@ def run(directory, *, prealerts=True, watch_b=False, report=False, skips=False, 
                 return
             at = now_ms()//MINUTE*MINUTE
             if claim(lease, directory, at):
-                return process(path, state, at, prealerts, watch_b)
+                market_root = directory if isolated else Path(os.environ.get("BN_STATE_DIR", root))
+                return process(path, state, at, prealerts, watch_b, market_root)
 
 
 def main():

@@ -6,6 +6,7 @@ from zoneinfo import ZoneInfo
 
 import entry_grade as G
 import first_move as F
+import radar_link
 import regime_check as R
 from first_move import FIVE, HOLD, MINUTE, Q, WAIT
 from paper_feed import bounded_call, now_ms, retryable
@@ -46,12 +47,15 @@ def context_note(row):
     flow = "主动买入" if row["side"] == "多" else "主动卖出"
     line = row["line"]
     note = f"确认线 {line:.9g}"
-    if share is not None:
+    radar = row.get("radar")
+    if share is not None and (not radar or radar["buy_at_signal"] is None or radar["side"] != row["side"]):
         note += f" · 确认前5分钟{flow} {share:.1%}"
     if row["side"] == "多" and row["opened"] <= line:
         note += " · 首价已回落至确认线或下方"
     if row["side"] == "空" and row["opened"] >= line:
         note += " · 首价已反弹至确认线或上方"
+    if radar:
+        note += "\n"+radar_link.describe(radar, row["opened"], stamp)
     c = row["context"]
     if c["price_pct"] is not None and c["oi_pct"] is not None:
         note += (f"\n截至 {stamp(c['lagged_ts'])} JST 的1小时变化"
@@ -283,6 +287,9 @@ def check_source(source, panels, feed, now, prealerts, clock):
                 elif R.skip_short(order):
                     rejected.append((row, "guard", None))
                 else:
+                    radar = radar_link.snapshot(source, grid, five, order)
+                    if radar:
+                        order["radar"] = radar
                     orders.append(order)
             done.append(route)
         elif prealerts and not source.get("alerted") and G.advance(row, grid, asof=now) == now:
@@ -324,7 +331,9 @@ def record(state, kind, row, at):
     event = dict(kind=kind, row=row)
     event_at = row["exit_ts"] if kind == "exit" else at
     item = dict(kind=kind, at=event_at, symbol=row["symbol"], text=render(event))
-    if kind == "entry" and state.get("watch_b_enabled"):
+    if kind in ("entry", "watch_b") and row.get("radar"):
+        item["radar"] = dict(row["radar"], observed_ts=row["observed_ts"], reference=row["opened"])
+    if kind == "entry" and (state.get("watch_b_enabled") or "radar" in item):
         item["text"] += "\n"+context_note(row)
     if kind == "watch_b":
         item.update(side=row["side"], route=row["route"], decision_ts=row["decision_ts"],
@@ -452,7 +461,13 @@ def status(state):
     results = [p["outcome"]["R"] for p in trades]
     panel = state["panels"].get(str(state["last"]//Q*Q), {})
     events = state.get("events", [])
+    linked = [e for e in events if "radar" in e]
+    matches = [e for e in linked if "matched" in e["radar"].get("scans", {}).values()]
     return dict(last_tick=state["last"], last_panel=panel.get("at"), symbols=panel.get("count"),
+                radar_contexts=len(linked), radar_matches=len(matches),
+                recent_radar=[dict(symbol=e["symbol"], kind=e["kind"], source_jst=stamp(e["radar"]["signal_ts"]),
+                                   relation=e["radar"]["relation"], scans=e["radar"].get("scans", {}))
+                              for e in linked[-5:]],
                 watch_b_enabled=state.get("watch_b_enabled", False),
                 watch_b_output=sum(e["kind"] == "watch_b" for e in events),
                 watch_b_expired=state.get("watch_b_expired", 0),

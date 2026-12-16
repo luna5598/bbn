@@ -33,6 +33,10 @@ hermes cron create '16,46 * * * *' --name bbn-alpha --script bbn-alpha.sh --no-a
 希望多看一些已确认的信号时，给原任务加上 `--watch-b`，组合为 `--no-prealerts --watch-b`。
 满足主动成交条件的 B 级信号只供人工观察，不占模拟仓位，不发送后续止损或退出提醒。
 
+A 级入场和 B 级观察都会附带原始放量异动、主动成交变化和首价位置。若同机运行半小时扫描，
+新版会从 `BN_STATE_DIR`（默认 `~/.hermes/state/bbn`）读取已完成的 Alpha、全市场记录并标明同向或反向。
+见[关联条件和排查方法](research/alpha_marketwide_2026/PAPER.md#关联主扫描记录)。
+
 用 `python3 hermes_bn_paper.py --status` 查看调度目录、统计和近期异常，`python3 hermes_bn_paper.py --skips` 查看逐条跳过原因。
 同一用户下默认只允许一个模拟盘目录持续执行。升级已有任务无需重新创建定时器。无需交易密钥，不下单，原有半小时扫描任务保持不变。
 详见[模拟盘部署、数据延迟和验证结果](research/alpha_marketwide_2026/PAPER.md)。
