@@ -88,7 +88,7 @@ class LiteTests(unittest.TestCase):
         self.assertEqual(B.status(self.state)["lite_radar"]["output"], 0)
         self.assertFalse(self.state["pending"] or self.state["positions"] or self.state["closed"])
 
-    def test_one_per_round_cooldown_then_reset_at_jst_midnight(self):
+    def test_one_per_round_cooldown_then_reset_at_bjt_midnight(self):
         first, second = self.step(0, 5, 5, 10)
         self.assertEqual([first["symbol"], second["symbol"]], [SYM, "ALT"])
         self.assertEqual(first["kind"], "lite")
@@ -97,7 +97,8 @@ class LiteTests(unittest.TestCase):
         self.assertEqual(self.step(30, 35)[0]["symbol"], SYM)
         self.state["lite"]["count"] = L.DAILY_LIMIT
         self.assertFalse(self.step(45, 50))
-        self.assertEqual(self.step(15*60, 15*60+5)[0]["symbol"], SYM)
+        self.assertFalse(self.step(15*60, 15*60+5))
+        self.assertEqual(self.step(16*60, 16*60+5)[0]["symbol"], SYM)
         self.assertEqual(self.state["lite"]["count"], 1)
 
     def test_tracking_is_silent_and_links_only_to_the_correct_impulse(self):
@@ -175,5 +176,5 @@ class LiteTests(unittest.TestCase):
                     sources=[(T+B.Q, SYM, "多")])
         item, = replay.evaluate(data, [], "daily")
         self.assertFalse(item["source"])
-        quota = Counter({L.jst_day(T): L.DAILY_LIMIT})
+        quota = Counter({L.day_number(T): L.DAILY_LIMIT})
         self.assertFalse(replay.evaluate(data, [], "daily", quota=quota))

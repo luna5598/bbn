@@ -47,7 +47,7 @@ def describe(radar, opened, stamp):
         position = "首价仍高于前高" if opened > level else "首价已跌回前高下方"
     else:
         position = "首价仍低于前低" if opened < level else "首价已收复前低"
-    lines = [f"{stamp(radar['signal_ts'])} JST · {radar['period']} 放量{impulse}"
+    lines = [f"{stamp(radar['signal_ts'])} 北京时间 · {radar['period']} 放量{impulse}"
              f" · 成交额 {radar['volume_ratio']:.2f} 倍",
              f"确认前{extreme}价较异动收盘 {radar['extreme_pct']:+.2f}%"
              f" · {position}（{level:.9g}）",

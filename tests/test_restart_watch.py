@@ -1,4 +1,4 @@
-"""Closed-bar parity, JST rollover, shared work and manual-only risk examples."""
+"""Closed-bar parity, Beijing rollover, shared work and manual-only risk examples."""
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 import json
@@ -103,6 +103,76 @@ class RestartTests(unittest.TestCase):
         self.feed.data.update({D: candle(D, high=99), D+F: setup(D+F)})
         self.assertFalse(self.step(0, 10))
 
+    def test_break_once_at_each_offset_after_wick_and_equal_close(self):
+        for minute in (20, 25, 30):
+            with self.subTest(minute=minute):
+                self.setUp()
+                t = D+minute*M-F
+                self.feed.data.update({D: setup(D), D+F: candle(D+F, high=102, close=100),
+                                       D+2*F: candle(D+2*F, high=105, close=103, volume=0),
+                                       t: candle(t, high=103, close=101),
+                                       t+F: candle(t+F, high=104, close=102)})
+                first, = self.step(0, 5, 10, 15, lite="notify")
+                self.assertEqual(first["kind"], "restart")
+                self.assertEqual(B.status(self.state)["restart_watch"]["tracking"], [SYM])
+                event, = self.step(20, 20, 25, 30, 35, 45)
+                self.assertEqual((event["kind"], event["at"]), ("restart_break", t+F))
+                self.assertEqual(event["observation"]["early_at"], D+F)
+                self.assertEqual(event["observation"]["price"], 101)
+                self.assertIn("突破确认", event["text"])
+                info = B.status(self.state)["restart_watch"]
+                self.assertEqual((info["breaks"], info["tracking"]), (1, []))
+                self.assertFalse(self.state["pending"] or self.state["positions"] or self.state["closed"])
+
+    def test_no_replay_or_promotion_of_missing_and_log_only_observations(self):
+        self.feed.data.update({D: setup(D), D+F: candle(D+F, high=102, close=101),
+                               D+2*F: candle(D+2*F, high=103, close=102)})
+        self.assertFalse(self.step(0, 10, 15))
+        self.state = B.initial()
+        self.assertFalse(self.step(0, 5, mode="log"))
+        self.assertFalse(self.step(10, 15))
+        self.assertEqual(self.state["restart"]["breaks"], 1)
+        self.state = B.initial()
+        self.step(0, 5)
+        self.assertFalse(self.step(15, 20))
+        self.assertEqual(self.state["restart"]["break_missed"], 1)
+        self.assertFalse(self.state["restart"]["pending_break"])
+        self.state = B.initial()
+        self.step(0, 5)
+        self.assertFalse(self.step(10, mode="log"))
+        self.assertFalse(self.step(15))
+
+    def test_break_at_midnight_uses_old_high_but_never_crosses_into_new_day(self):
+        for offset in (-F, 0):
+            self.setUp()
+            end = D+W.DAY
+            self.feed.data[D] = setup(D)
+            self.feed.data[end+offset] = candle(end+offset, high=102, close=101)
+            self.step(0, 5, 1425)
+            events = self.step(1440, 1445, 1455)
+            self.assertEqual([r["kind"] for r in events], ["restart_break"] if offset == -F else [])
+            self.assertFalse(self.state["restart"]["pending_break"])
+
+    def test_expired_early_cancels_follow_up_and_expired_break_is_not_sent(self):
+        with tempfile.TemporaryDirectory() as tmp, redirect_stdout(StringIO()) as out:
+            path = Path(tmp)/"paper.json"
+            for expire_first in (True, False):
+                self.setUp()
+                self.feed.data.update({D: setup(D), D+F: candle(D+F, high=102, close=101)})
+                self.state["outbox"] = self.step(0, 5)
+                with patch.object(cli, "now_ms", return_value=D+F+(M if expire_first else 2000)):
+                    self.assertEqual(cli.emit(path, self.state), not expire_first)
+                events = self.step(10, 15)
+                if expire_first:
+                    self.assertEqual(events, [])
+                    continue
+                self.state["outbox"] = events
+                with patch.object(cli, "now_ms", return_value=D+2*F+M):
+                    self.assertFalse(cli.emit(path, self.state))
+                self.assertEqual(self.state["restart"]["break_expired"], 1)
+            self.assertIn("北京时间", out.getvalue())
+            self.assertNotIn("突破确认", out.getvalue())
+
     def test_off_log_and_skipped_first_are_never_replayed(self):
         self.feed.data.update({D: setup(D), D+2*F: setup(D+2*F)})
         self.assertFalse(self.step(0, 5, mode="off"))
@@ -166,15 +236,16 @@ class RestartTests(unittest.TestCase):
         self.assertEqual(self.feed.calls, [("panel", D)])
 
     def test_cold_start_bootstrap_waits_for_idle_and_does_not_replay(self):
-        self.feed.data[T] = setup(T)
+        start = D+540*M
+        self.feed.data[start] = setup(start)
         self.assertFalse(self.step(540))
         self.assertEqual(self.state["restart"]["todo"], [SYM])
         self.assertFalse(self.step(541, 542, 545, 555))
-        self.assertEqual(self.feed.calls, [("panel", T), ("batch", D, W.BARS), ("panel", T+B.Q)])
+        self.assertEqual(self.feed.calls, [("panel", start), ("batch", D, W.BARS), ("panel", start+B.Q)])
         self.assertEqual(self.state["restart"]["checked"], [SYM])
         self.assertFalse(self.state["restart"]["watch"])
 
-    def test_last_bar_of_old_day_uses_old_peak_before_jst_rotation(self):
+    def test_last_bar_of_old_day_uses_old_peak_before_bjt_rotation(self):
         self.feed.data[D+W.DAY-F] = setup(D+W.DAY-F)
         event, = self.step(0, 1425, 1440, 1440)
         self.assertEqual(event["observation"]["day"], D)
@@ -216,7 +287,7 @@ class RestartTests(unittest.TestCase):
             self.feed.data[T-2*F] = candle(T-2*F, high=102, close=101)
             self.feed.data[T-F] = candle(T-F, high=101, close=99)
             # The first five-minute candle at T closes back above the level.
-            event, = self.step(0, 540, 545, 546, 547, mode=mode, guide=guide)
+            event, = self.step(0, 480, 485, 486, 487, mode=mode, guide=guide)
             ledger = [self.state[k] for k in ("positions", "pending", "closed", "skipped", "entry_checks")]
             return event, ledger
 

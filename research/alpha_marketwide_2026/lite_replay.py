@@ -8,7 +8,8 @@ from pathlib import Path
 from statistics import median
 
 from first_move import DAY, FIVE, LIQUID, MINUTE, P, Q, historical_identity, within
-from lite_radar import DAILY_LIMIT, baseline, jst_day, measure, select
+from beijing import day_number
+from lite_radar import DAILY_LIMIT, baseline, measure, select
 from replay_entries import FOLLOWUP, candidate_frames, ranked_episode_selection, strategy
 import entry_grade as G
 import regime_check as R
@@ -76,7 +77,7 @@ def evaluate(data, entries, rule, *, quota=None):
     flow, daily = RULES[rule]
     last, results = {}, []
     for at, batch in groupby(sorted(data["rows"], key=lambda r: r["at"]), key=lambda r: r["at"]):
-        if quota is not None and quota[jst_day(at)] >= DAILY_LIMIT:
+        if quota is not None and quota[day_number(at)] >= DAILY_LIMIT:
             continue
         q = at//Q*Q
         candidates = [r for r in batch if (q, r["symbol"]) not in busy and (q-Q, r["symbol"]) not in busy]
@@ -85,7 +86,7 @@ def evaluate(data, entries, rule, *, quota=None):
             continue
         last[pick["symbol"]] = at
         if quota is not None:
-            quota[jst_day(at)] += 1
+            quota[day_number(at)] += 1
         # Future outcomes are joined only after selecting the notification.
         key = q+Q, pick["symbol"], pick["side"]
         results.append(dict(at=at, lead=(q+Q-at)//MINUTE, source=key in sources,
@@ -96,8 +97,8 @@ def evaluate(data, entries, rule, *, quota=None):
 
 def metrics(results, start, end, n_entries):
     days = (end-start)//DAY
-    counts = Counter(jst_day(r["at"]) for r in results)
-    daily = sorted(counts[i] for i in range(jst_day(start), jst_day(end-1)+1))
+    counts = Counter(day_number(r["at"]) for r in results)
+    daily = sorted(counts[i] for i in range(day_number(start), day_number(end-1)+1))
     full = [r for r in results if r["full"]]
     hits = [r for r in full if r["source"]]
     mature = [r for r in results if r["mature"]]

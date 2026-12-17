@@ -1,15 +1,12 @@
 """Closed five-minute observations between the regular Alpha panels."""
 from statistics import median
 
-from fetch_market import FIVE, H, Q
+from beijing import day_number, day_start
+from fetch_market import FIVE, Q
 
 COOLDOWN = 2*Q
 DAILY_LIMIT = 10
 MINUTE = 60_000
-
-
-def jst_day(now):
-    return (now+9*H)//(24*H)
 
 
 def baseline(quarters, five):
@@ -57,7 +54,7 @@ def render(row, stamp):
     return (f"轻量雷达｜{row['symbol']}｜放量{action} · 仅观察，方向未确认\n"
             f"前{minutes}分钟 {row['move']:+.2f}% · 收盘 {row['price']:.9g} · 6小时{boundary} {row['level']:.9g}\n"
             f"累计成交额为常规15分钟的 {row['ratio']:.2f} 倍 · 主动{flow} {row['share']:.1%}"
-            f" · 24小时 {row['daily']:+.2f}%\n下一次完整扫描 {stamp(row['quarter']+Q)} JST")
+            f" · 24小时 {row['daily']:+.2f}%\n下一次完整扫描 {stamp(row['quarter']+Q)} 北京时间")
 
 
 def due(state, now):
@@ -69,7 +66,7 @@ def due(state, now):
     return (any(r["quarter"] == q and r["at"] < now and "fade_at" not in r
                 for r in lite.get("recent", [])) or
             (now % FIVE == 0 and now != q and
-             (lite.get("day") != jst_day(now) or lite["count"] < DAILY_LIMIT)))
+             (lite.get("day") != day_number(now) or lite["count"] < DAILY_LIMIT)))
 
 
 def track(row, bar, now):
@@ -83,12 +80,16 @@ def track(row, bar, now):
         row.update(fade_at=now, fade_share=share, fade_price=bar[4])
 
 
+def rollover(lite, now):
+    if lite.get("day") != day_number(now):
+        lite.update(day=day_number(now), count=0)
+
+
 def scan(state, feed, now, mode, clock, stamp):
     """Best-effort work after the paper tick. On incomplete coverage skip the ranking."""
     lite = state["lite"]
     q = now//Q*Q
-    if lite.get("day") != jst_day(now):
-        lite.update(day=jst_day(now), count=0)
+    rollover(lite, now)
     if now % FIVE or now == q or lite["count"] >= DAILY_LIMIT:
         return
     deadline = now+15_000
@@ -145,7 +146,7 @@ def annotate(item, row, state, stamp):
             if r["mode"] != "notify" or state["lite_mode"] != "notify":
                 return
             item["lite_at"] = r["at"]
-            item["text"] += f"\n轻量雷达 {stamp(r['at'])} JST · 提前 {(row['signal_ts']-r['at'])//MINUTE} 分钟发现异动"
+            item["text"] += f"\n轻量雷达 {stamp(r['at'])} 北京时间 · 提前 {(row['signal_ts']-r['at'])//MINUTE} 分钟发现异动"
             if "fade_at" in r:
                 flow = "买入" if side == "多" else "卖出"
                 item["text"] += f" · {stamp(r['fade_at'])} 单分钟主动{flow}降至 {r['fade_share']:.1%}"
@@ -157,7 +158,7 @@ def status(state, stamp):
     counters = ("completed", "failures", "track_failures", "selected", "checked", "matched", "to_ab", "expired")
     return dict(mode=state.get("lite_mode", "off"), last_scan=info.get("scan_at"),
                 symbols=info.get("symbols"), error=info.get("error"), track_error=info.get("track_error"),
-                last_day_jst=stamp((info["day"]*24-9)*H) if "day" in info else None,
+                last_day_bjt=stamp(day_start(info["day"])) if "day" in info else None,
                 last_day_count=info.get("count", 0), recent=info.get("recent", [])[-5:],
                 output=sum(e["kind"] == "lite" for e in state.get("events", [])),
                 **{k: info.get(k, 0) for k in counters})

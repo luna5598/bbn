@@ -3,21 +3,20 @@
 import argparse
 from contextlib import contextmanager
 from dataclasses import fields
-from datetime import datetime
 import fcntl
 import json
 import os
 from pathlib import Path
 import sys
 import time
-from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parent/"research/alpha_marketwide_2026"))
+from beijing import stamp
 from hermes_bn_marketwide import configure_proxy
 from paper_feed import PublicFeed, now_ms
-from paper_runner import MINUTE, due, initial, status, tick
+from paper_runner import MINUTE, due, initial, migrate_calendar, status, tick
 from radar_link import link_alerts
-from risk_guide import RiskGuide
+from risk_guide import RiskCap, RiskGuide
 
 
 def save(path, state):
@@ -33,11 +32,17 @@ def emit(path, state, *, restart=None):
     # Manual observations expire at the end of their reference minute.
     fresh = []
     for item in state["outbox"]:
-        if item["kind"] == "restart":
+        if item["kind"] in ("restart", "restart_break"):
             mode = state.get("restart_mode") if restart is None else restart
             if ready >= item["at"]+MINUTE or mode != "notify":
                 info = state.setdefault("restart", {"recent": []})
                 key = "expired" if ready >= item["at"]+MINUTE else "suppressed"
+                if item["kind"] == "restart_break":
+                    key = "break_"+key
+                else:
+                    waiting = info.get("pending_break", {})
+                    if waiting.get(item["symbol"], {}).get("at") == item["at"]:
+                        del waiting[item["symbol"]]
                 info[key] = info.get(key, 0)+1
                 continue
         if item["kind"] == "lite" and ready >= item["at"]+MINUTE:
@@ -55,9 +60,10 @@ def emit(path, state, *, restart=None):
     if not fresh:
         save(path, state)
         return False
-    label = datetime.fromtimestamp(ready/1000, ZoneInfo("Asia/Tokyo")).strftime("%m-%d %H:%M:%S")
-    channel = "人工观察" if all(e["kind"] in ("watch_b", "lite", "restart") for e in fresh) else "模拟盘"
-    lines = [f"BBN Alpha {channel} · {label} JST"]
+    label = stamp(ready, seconds=True)
+    manual = ("watch_b", "lite", "restart", "restart_break")
+    channel = "人工观察" if all(e["kind"] in manual for e in fresh) else "模拟盘"
+    lines = [f"BBN Alpha {channel} · {label} 北京时间"]
     for item in state["outbox"]:
         item["ready_ts"] = ready
         item["ready_delay_ms"] = ready-item["at"]
@@ -103,7 +109,7 @@ def claim(path, directory, at):
     return True
 
 
-def process(path, state, at, prealerts, watch_b, market_root, lite, restart="off", guide=None):
+def process(path, state, at, prealerts, watch_b, market_root, lite, restart="off", guide=None, cap=None):
     emitted = emit(path, state, restart=restart)
     if not due(state, at, prealerts=prealerts, lite=lite, restart=restart):
         return
@@ -111,7 +117,7 @@ def process(path, state, at, prealerts, watch_b, market_root, lite, restart="off
     time.sleep(max(0, (at+2000-now_ms())/1000))
     configure_proxy()
     errors = tick(state, PublicFeed(lite=lite != "off"), at, prealerts=prealerts,
-                  watch_b=watch_b, lite=lite, restart=restart, guide=guide)
+                  watch_b=watch_b, lite=lite, restart=restart, guide=guide, cap=cap)
     link_alerts(state["outbox"], market_root)
     save(path, state)
     emitted = emit(path, state) or emitted
@@ -124,7 +130,7 @@ def process(path, state, at, prealerts, watch_b, market_root, lite, restart="off
 
 
 def run(directory, *, prealerts=True, watch_b=False, report=False, skips=False, isolated=False, lite="off",
-        restart="off", guide=None):
+        restart="off", guide=None, cap=None):
     directory = directory.expanduser().resolve()
     directory.mkdir(exist_ok=True, parents=True)
     path = directory/"paper.json"
@@ -139,6 +145,7 @@ def run(directory, *, prealerts=True, watch_b=False, report=False, skips=False, 
         state = read_json(path, initial())
         if state.get("version") != 1:
             raise ValueError("Unsupported paper state")
+        migrate_calendar(state)
         if report:
             summary = status(state)
             summary["scheduler"] = read_json(lease, {})
@@ -155,7 +162,7 @@ def run(directory, *, prealerts=True, watch_b=False, report=False, skips=False, 
             at = now_ms()//MINUTE*MINUTE
             if claim(lease, directory, at):
                 market_root = directory if isolated else Path(os.environ.get("BN_STATE_DIR", root))
-                return process(path, state, at, prealerts, watch_b, market_root, lite, restart, guide)
+                return process(path, state, at, prealerts, watch_b, market_root, lite, restart, guide, cap)
 
 
 def main():
@@ -171,22 +178,28 @@ def main():
     parser.add_argument("--lite-radar", choices=("off", "log", "notify"), default="off",
                         help="Optional early five-minute observations. Log locally or notify for manual review.")
     parser.add_argument("--restart-watch", choices=("off", "log", "notify"), default="off",
-                        help="Watch prior-day JST pullbacks near yesterday's high. No orders.")
-    group = parser.add_argument_group("Manual USDT price references (never changes paper stops)")
-    group.add_argument("--risk-guide", action="store_true", help="Show examples on A/B messages")
+                        help="Watch Beijing-day pullbacks and confirmed breaks of yesterday's high. No orders.")
+    group = parser.add_argument_group("USDT risk references and optional paper stop limit")
+    group.add_argument("--risk-guide", action="store_true", help="Show manual examples on A/B messages")
+    group.add_argument("--risk-cap", action="store_true",
+                       help="Limit initial risk on new paper positions and B examples after grading")
     group.add_argument("--margin-u", type=float, help="Example margin (default 250)")
     group.add_argument("--leverage", type=float, help="Example leverage (default 5)")
-    group.add_argument("--risk-u", type=float, help="Loss budget to compare with signal risk (default 75)")
+    group.add_argument("--risk-u", type=float, help="Loss budget, applied only with --risk-cap (default 75)")
     group.add_argument("--breakeven-u", type=float, help="Profit to move stop to cost (default 25)")
     group.add_argument("--lock-trigger-u", type=float, help="Profit to start locking gains (default 100)")
     group.add_argument("--lock-u", type=float, help="Profit to protect (default 50)")
     group.add_argument("--reduce-u", type=float, help="Consider reducing above this profit (default 200)")
     args = parser.parse_args()
     settings = {f.name: getattr(args, f.name) for f in fields(RiskGuide) if getattr(args, f.name) is not None}
-    if settings and not args.risk_guide:
-        parser.error("Manual USDT settings require --risk-guide")
+    sizing = {f.name: settings[f.name] for f in fields(RiskCap) if f.name in settings}
+    if sizing and not (args.risk_guide or args.risk_cap):
+        parser.error("USDT sizing requires --risk-guide or --risk-cap")
+    if settings.keys()-sizing.keys() and not args.risk_guide:
+        parser.error("Manual profit thresholds require --risk-guide")
     try:
         guide = RiskGuide(**settings) if args.risk_guide else None
+        cap = RiskCap(**sizing) if args.risk_cap else None
     except ValueError as exc:
         parser.error(str(exc))
     default = Path(os.environ.get("BN_PAPER_DIR", scheduler_root()/"alpha-paper"))
@@ -195,7 +208,7 @@ def main():
     try:
         return run(args.state or default, prealerts=not args.no_prealerts, watch_b=args.watch_b, report=args.status,
                    skips=args.skips, isolated=args.isolated, lite=args.lite_radar,
-                   restart=args.restart_watch, guide=guide)
+                   restart=args.restart_watch, guide=guide, cap=cap)
     except (OSError, ValueError, KeyError, TypeError) as exc:
         print(f"BBN 模拟盘运行失败 | {exc}", file=sys.stderr)
         return 1

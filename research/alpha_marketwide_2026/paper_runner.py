@@ -1,10 +1,10 @@
 """Causal Alpha paper trading. A tick takes one closed-minute boundary in UTC ms."""
 from dataclasses import asdict
-from datetime import datetime
 from http.client import IncompleteRead
+from math import isfinite
 import time
-from zoneinfo import ZoneInfo
 
+from beijing import ZONE, day_number, midnight, stamp
 import entry_grade as G
 import first_move as F
 import lite_radar as L
@@ -24,8 +24,32 @@ EXIT = {"initial": "初始止损", "cost": "保本退出", "lock": "锁利退出
 
 
 def initial():
-    return dict(version=1, panels={}, queue=[], pending=[], positions={}, closed=[], skipped={},
+    return dict(version=1, timezone=ZONE.key, panels={}, queue=[], pending=[], positions={}, closed=[], skipped={},
                 last=0, retry_after=0, outbox=[])
+
+
+def migrate_calendar(state):
+    """Upgrade the old v1 calendar in memory. Never reprice trades or edit sent text."""
+    if state.get("timezone") == ZONE.key:
+        return
+    for records, field, timestamp in (("skip_log", "time", "at"), ("entry_checks", "scheduled", "entry_ts")):
+        for row in state.get(records, []):
+            row.pop(field+"_jst", None)
+            row[field+"_bjt"] = stamp(row[timestamp])
+    last = state["last"]
+    if "lite" in state:
+        info = state["lite"]
+        # The last 30 picks cover both old quota days intersecting one new day.
+        info.update(day=day_number(last), count=sum(day_number(r["at"]) == day_number(last)
+                                                   for r in info["recent"]))
+    if "restart" in state:
+        info = state["restart"]
+        day = midnight(last)
+        seen = sorted({r["symbol"] for r in info["recent"] if day <= r["at"] <= last})
+        # A different prior-day high invalidates cached setups. Rebuild on the next panel.
+        info.update(day=day, seen=seen, pool={}, checked=[], context={}, confirmed={}, watch=[],
+                    pending_break={}, todo=[], retries={}, quarter=None)
+    state["timezone"] = ZONE.key
 
 
 def price(position, multiple):
@@ -33,8 +57,44 @@ def price(position, multiple):
     return position["opened"]+direction*multiple*position["risk"]
 
 
-def stamp(at):
-    return datetime.fromtimestamp(at/1000, ZoneInfo("Asia/Tokyo")).strftime("%m-%d %H:%M")
+def invalidation(row):
+    return row["risk_cap"]["structure_stop"] if "risk_cap" in row else price(row, -1)
+
+
+def read_book(feed, symbol, now, clock, deadline):
+    """Best effort only. A pre-signal quote cannot describe drift from the opening trade."""
+    if feed.retry_after or clock() >= deadline:
+        return None
+    try:
+        book = bounded_call(min(1.5, (deadline-clock())/1000), feed.book, symbol)
+        seen = clock()
+        if (book and seen < deadline and book["time"] >= now and -2000 <= seen-book["time"] <= 10_000
+                and 0 < book["bid"] <= book["ask"] and isfinite(book["ask"])):
+            return book
+    except DATA_ERRORS:
+        pass
+    return None
+
+
+def drift(row):
+    quote = row.get("book")
+    if not quote:
+        return None
+    is_long = row["side"] == "多"
+    key = "ask" if is_long else "bid"
+    change = quote[key]/row["opened"]-1
+    return dict(time=quote["time"], side=key, price=quote[key], reference=row["opened"],
+                change_pct=100*change, directional_pct=100*change if is_long else -100*change)
+
+
+def quote_note(row):
+    ref = drift(row)
+    if not ref:
+        return "无新鲜盘口，偏离未知"
+    side = "卖一" if ref["side"] == "ask" else "买一"
+    caution = " · 顺向，留意追价" if round(ref["directional_pct"], 2) > 0 else ""
+    return (f"{stamp(ref['time'], seconds=True)} {side} {ref['price']:.9g}"
+            f" · 较首价 {ref['change_pct']:+.2f}%{caution}")
 
 
 def flow_share(row):
@@ -61,7 +121,7 @@ def context_note(row):
         note += "\n"+radar_link.describe(radar, row["opened"], stamp)
     c = row["context"]
     if c["price_pct"] is not None and c["oi_pct"] is not None:
-        note += (f"\n截至 {stamp(c['lagged_ts'])} JST 的1小时变化"
+        note += (f"\n截至北京时间 {stamp(c['lagged_ts'])} 的1小时变化"
                  f" · 价格 {c['price_pct']:+.2f}% · 持仓量 {c['oi_pct']:+.2f}%")
     return note
 
@@ -75,19 +135,15 @@ def render(event):
         return title+f"提前预警 · {ROUTE[r['route']]}\n观察线 {r['line']:.9g}，等待确认"
     if kind == "watch_b":
         reason = "止损距离超过 1 ATR" if r["side"] == "空" else "末分钟未同时收阳并突破前一分钟高点"
+        book = "\n"+quote_note(r) if "book" in r else ""
         return (f"B 级观察｜偏{r['side']}｜{r['symbol']}｜{ROUTE[r['route']]}\n"
-                f"确认 {stamp(r['decision_ts'])} JST · 参考首价 {r['opened']:.9g}"
-                f" · 失效参考 {price(r, -1):.9g}\n{context_note(r)}\n"
+                f"确认 {stamp(r['decision_ts'])} 北京时间 · 参考首价 {r['opened']:.9g}"
+                f" · 结构失效参考 {invalidation(r):.9g}{book}\n{context_note(r)}\n"
                 f"{reason} · 仅供人工判断，不计入模拟仓位")
     if kind == "entry":
-        quote = r.get("book")
-        ref = "无新鲜盘口"
-        if quote:
-            ref = "卖一" if r["side"] == "多" else "买一"
-            ref += f" {quote['ask' if r['side']=='多' else 'bid']:.9g}"
-        return (title+f"A 级开仓 · {ROUTE[r['route']]}\n确认 {stamp(r['decision_ts'])} JST"
-                f" · 模拟价 {r['opened']:.9g} · {ref}\n止损 {price(r, -1):.9g}"
-                f" · 1R 保本触发 {price(r, 1):.9g} · 首价采集延迟 {r['lag_ms']/1000:.1f} 秒")
+        return (title+f"A 级开仓 · {ROUTE[r['route']]}\n确认 {stamp(r['decision_ts'])} 北京时间"
+                f" · 模拟价 {r['opened']:.9g}\n{quote_note(r)}\n止损 {price(r, -1):.9g}"
+                f" · 1分钟收盘达 +1R 保本 {price(r, 1):.9g} · 首价采集延迟 {r['lag_ms']/1000:.1f} 秒")
     if kind == "stop":
         stop = r["stop"]
         return title+("移至成本" if not stop else f"跟踪至 +{stop:g}R")+f" · 止损 {price(r, stop):.9g}"
@@ -103,7 +159,7 @@ def skip(state, reason, row, now, detail=None):
     else:
         counts = state["skipped"]
         counts[reason] = counts.get(reason, 0)+1
-    item = dict(at=now, time_jst=stamp(now), symbol=row["symbol"], reason=reason)
+    item = dict(at=now, time_bjt=stamp(now), symbol=row["symbol"], reason=reason)
     for field in ("side", "route", "signal_ts", "decision_ts", "entry_ts"):
         if field in row:
             item[field] = row[field]
@@ -209,10 +265,7 @@ def assess_candidate(order, feed, now, clock):
     position["grade"] = G.grade(position, order["states"][str(at//Q*Q)], grid)
     if position["grade"] != "A":
         return position, "grade_b"
-    try:
-        position["book"] = feed.book(symbol)
-    except DATA_ERRORS:
-        position["book"] = None
+    position["book"] = read_book(feed, symbol, now, clock, now+MINUTE)
     return position, "opened"
 
 
@@ -221,7 +274,7 @@ def track_entry(state, order, result, feed, now):
     symbol, at = order["symbol"], order["entry_ts"]
     trace = {} if result in ("capacity", "late") else getattr(feed, "opening_checks", {}).get((symbol, at), {})
     checks = state.setdefault("entry_checks", [])
-    checks.append(dict(symbol=symbol, entry_ts=at, scheduled_jst=stamp(at),
+    checks.append(dict(symbol=symbol, entry_ts=at, scheduled_bjt=stamp(at),
                        tick_delay_ms=now-at, result=result, **trace))
     del checks[:-20]
 
@@ -344,13 +397,21 @@ def record(state, kind, row, at, guide=None):
         item["text"] += "\n"+context_note(row)
     if kind == "watch_b":
         item.update(side=row["side"], route=row["route"], decision_ts=row["decision_ts"],
-                    line=row["line"], reference=row["opened"], invalidation=price(row, -1),
+                    line=row["line"], reference=row["opened"], invalidation=invalidation(row),
                     flow_share=flow_share(row))
     if kind in ("entry", "watch_b") and state.get("lite_mode", "off") != "off":
         L.annotate(item, row, state, stamp)
     if kind in ("entry", "watch_b"):
+        if "book" in row:
+            item["drift"] = drift(row)
         if state.get("restart_mode", "off") != "off":
             W.annotate(item, row, state)
+        if "risk_cap" in row:
+            cap = item["risk_cap"] = row["risk_cap"].copy()
+            label = "模拟止损" if kind == "entry" else f"止损参考 {cap['stop']:.9g}"
+            note = f"由结构位 {cap['structure_stop']:.9g} 收紧" if cap["clipped"] else "沿用结构位"
+            item["text"] += (f"\n{label} · {note} · 1R ≈ {cap['initial_loss_u']:.2f}U"
+                             f"（{cap['margin_u']:g}U × {cap['leverage']:g}X，上限 {cap['risk_u']:g}U）")
         if guide:
             guide.annotate(item, row)
     state["outbox"].append(item)
@@ -404,7 +465,7 @@ def restart_tick(state, feed, now, clock, history, shared, idle):
 
 
 def tick(state, feed, now, *, clock=now_ms, prealerts=True, watch_b=False, lite="off",
-         restart="off", guide=None):
+         restart="off", guide=None, cap=None):
     """Consume a single minute. Catch up exits, but never backfill missed entries."""
     if now % MINUTE:
         raise ValueError("Expected a minute boundary")
@@ -412,8 +473,11 @@ def tick(state, feed, now, *, clock=now_ms, prealerts=True, watch_b=False, lite=
         return []
     state["watch_b_enabled"] = watch_b
     state["lite_mode"] = lite
+    if lite != "off" and "lite" in state:
+        L.rollover(state["lite"], now)
     state["restart_mode"] = restart
     state["risk_guide"] = asdict(guide) if guide else None
+    state["risk_cap"] = asdict(cap) if cap else None
     errors = []
     active = state["positions"]
     for symbol, pos in list(active.items()):
@@ -451,17 +515,14 @@ def tick(state, feed, now, *, clock=now_ms, prealerts=True, watch_b=False, lite=
             continue
         track_entry(state, order, status, feed, now)
         if status == "opened":
+            if cap:
+                cap.apply(pos)
             active[symbol] = pos
             record(state, "entry", pos, now, guide)
         else:
             skip(state, status, order, now)
             if watch_b and status == "grade_b":
                 observations.append(pos)
-
-    if observations:
-        last = state.setdefault("watch_b_last", {})
-        for row in watch_candidates(observations, active, last, now):
-            record(state, "watch_b", row, now, guide)
 
     quarter = now//Q*Q
     panels = state["panels"]
@@ -506,6 +567,18 @@ def tick(state, feed, now, *, clock=now_ms, prealerts=True, watch_b=False, lite=
             except DATA_ERRORS as exc:
                 errors.append(f"{source['symbol']} watch: {exc}")
                 skip(state, "watch_error", source, now, type(exc).__name__)
+    if observations:
+        last = state.setdefault("watch_b_last", {})
+        # Optional B quotes share one time budget. Never hold up an A notification.
+        busy = errors or state["outbox"] or state["pending"]
+        deadline = 0 if busy else min(now+MINUTE-2000, clock()+1500)
+        for row in watch_candidates(observations, active, last, now):
+            if cap:
+                cap.apply(row)
+            if guide or cap:
+                row["book"] = read_book(feed, row["symbol"], now, clock, deadline)
+            record(state, "watch_b", row, now, guide)
+
     shared = None
     if (lite != "off" and not errors and not state["outbox"] and not feed.retry_after
             and L.due(state, now)):
@@ -527,11 +600,14 @@ def status(state):
     events = state.get("events", [])
     linked = [e for e in events if "radar" in e]
     matches = [e for e in linked if "matched" in e["radar"].get("scans", {}).values()]
-    return dict(last_tick=state["last"], last_panel=panel.get("at"), symbols=panel.get("count"),
+    return dict(timezone=ZONE.key, last_tick=state["last"], last_panel=panel.get("at"), symbols=panel.get("count"),
+                last_tick_bjt=stamp(state["last"]) if state["last"] else None,
+                last_panel_bjt=stamp(panel["at"]) if panel.get("at") else None,
                 lite_radar=L.status(state, stamp),
                 restart_watch=W.status(state, stamp), risk_guide=state.get("risk_guide"),
+                risk_cap=state.get("risk_cap"),
                 radar_contexts=len(linked), radar_matches=len(matches),
-                recent_radar=[dict(symbol=e["symbol"], kind=e["kind"], source_jst=stamp(e["radar"]["signal_ts"]),
+                recent_radar=[dict(symbol=e["symbol"], kind=e["kind"], source_bjt=stamp(e["radar"]["signal_ts"]),
                                    relation=e["radar"]["relation"], scans=e["radar"].get("scans", {}))
                               for e in linked[-5:]],
                 watch_b_enabled=state.get("watch_b_enabled", False),

@@ -115,7 +115,7 @@ class ReliabilityTests(unittest.TestCase):
         item, = self.state["skip_log"]
         self.assertEqual((item["symbol"], item["reason"], item["at"], item["route"]),
                          (SYM, "guard", T+6*M, "fade_loss"))
-        self.assertEqual(item["time_jst"], B.stamp(T+6*M))
+        self.assertEqual(item["time_bjt"], B.stamp(T+6*M))
         self.assertFalse(self.state["pending"])
 
     def test_expiration_and_missed_confirmation_are_distinct(self):

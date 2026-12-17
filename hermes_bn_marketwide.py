@@ -3,7 +3,6 @@
 
 import argparse
 from contextlib import redirect_stdout
-from datetime import datetime
 import fcntl
 import json
 import os
@@ -11,9 +10,9 @@ from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
 import time
-from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "research/alpha_marketwide_2026"))
+from beijing import stamp
 from fetch_market import H, Q, fetch, parse_bars, scan_cutoff, unpack
 from analyze_market import analyze, closed_activity
 
@@ -62,9 +61,8 @@ def render_alerts(summary, replay, inputs):
         lines.append(f"{alert['symbol']}｜15m 缠论{alert['point']}｜1h 笔向上｜收 {alert['signal_close']:.10g}")
     if not lines:
         return ""
-    stamp = datetime.fromtimestamp(cutoff / 1000, ZoneInfo("Asia/Tokyo"))
     market = "币安全部加密 USDT 永续" if summary["universe_scope"] == "crypto" else "币安 Alpha"
-    header = f"{market}｜{stamp:%m-%d %H:%M} 日本时间｜扫描 {summary['roster']} 个合约"
+    header = f"{market}｜{stamp(cutoff)} 北京时间｜扫描 {summary['roster']} 个合约"
     return "\n".join([header, *lines])
 
 

@@ -37,8 +37,10 @@ hermes cron create '16,46 * * * *' --name bbn-alpha --script bbn-alpha.sh --no-a
 给原任务加 `--lite-radar log` 可只做记录，改为 `--lite-radar notify` 才推送异动。默认关闭，不影响原策略分级。
 
 可选的[二次启动观察与仓位参考](research/alpha_marketwide_2026/RESTART_WATCH.md)也沿用原任务。
-`--restart-watch notify` 在昨日冲高回调、今天放量靠近昨高时提醒，并为符合昨日形态的 A/B 信号附上趋势背景。
-`--risk-guide` 按 250U 保证金、5X 杠杆示例换算 A/B 的止损风险与手动保护价。两项均默认关闭，不下单。
+本分支的扫描和提醒统一使用北京时间。每日名额和昨日高点在北京时间 00:00 切换。
+`--restart-watch notify` 在昨日冲高回调、今天放量靠近昨高时提醒，随后首次 5 分钟收盘突破昨高时再确认一次。
+`--risk-guide` 展示手动保护价。`--risk-cap` 单独启用新模拟仓位的初始风险上限，默认以 250U × 5X 估算，取原结构风险和 75U 中较小者。
+A 级和启用仓位参考的 B 级显示新鲜盘口相对首价的偏离。所有操作均为模拟或观察，不连接交易账户。
 
 A 级入场和 B 级观察都会附带原始放量异动、主动成交变化和首价位置。若同机运行半小时扫描，
 新版会从 `BN_STATE_DIR`（默认 `~/.hermes/state/bbn`）读取已完成的 Alpha、全市场记录并标明同向或反向。

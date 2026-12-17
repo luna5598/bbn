@@ -1,22 +1,19 @@
-"""JST prior-day spike/pullback observations. No ranking or paper orders."""
+"""Beijing prior-day spike/pullback observations. No ranking or paper orders."""
 from http.client import IncompleteRead
 from statistics import median
 
-from fetch_market import FIVE, H, Q
+from beijing import midnight, stamp
+from fetch_market import FIVE, Q
 from first_move import DAY, LIQUID, historical_identity
 
 BARS = DAY//FIVE
 BATCH = 32
 
 
-def midnight(at):
-    return (at+9*H)//DAY*DAY-9*H
-
-
 def profile(bars, day):
     """Yesterday's first traded open, first peak and strictly later traded trough."""
     if len(bars) != BARS or bars[0][0] != day-DAY or bars[-1][0]+FIVE != day:
-        raise ValueError("Incomplete prior JST day")
+        raise ValueError("Incomplete prior Beijing day")
     traded = [b for b in bars if b[7] > 0]
     if not traded:
         return None
@@ -80,8 +77,37 @@ def render(row):
             f" · 主动买入 {row['buy']:.1%} · {ratio}")
 
 
+def confirm_break(state, symbol, row, now):
+    """Consume the first traded close above yesterday's high, even if we missed it."""
+    info = state["restart"]
+    waiting = info.get("pending_break", {})
+    if symbol not in waiting or "hit" not in row:
+        return
+    early = waiting.pop(symbol)
+    if (row["hit"] != now or not early["at"] < now <= early["day"]+DAY
+            or row["high"] != early["high"]):
+        info["break_missed"] = info.get("break_missed", 0)+1
+        return
+    notify = early["mode"] == state["restart_mode"] == "notify"
+    item = dict(symbol=symbol, day=early["day"], high=early["high"], at=now, price=row["close"],
+                early_at=early["at"], early_price=early["price"], mode="notify" if notify else "log")
+    info["breaks"] = info.get("breaks", 0)+1
+    recent = info.setdefault("recent_breaks", [])
+    recent.append(item)
+    del recent[:-30]
+    if notify:
+        text = (f"二次启动突破确认｜{symbol}｜仅供人工观察\n"
+                f"{stamp(now)} 北京时间 · 5分钟首次收上昨高 {item['high']:.9g}"
+                f" · 收盘 {item['price']:.9g}（{item['price']/item['high']-1:+.2%}）\n"
+                f"前次观察 {stamp(early['at'])} · 观察价 {early['price']:.9g}"
+                f" · 至今 {item['price']/early['price']-1:+.2%}")
+        state["outbox"].append(dict(kind="restart_break", at=now, symbol=symbol,
+                                    text=text, observation=item.copy()))
+
+
 def observe(state, symbol, row, now):
     info = state["restart"]
+    confirm_break(state, symbol, row, now)
     if (row["volume"] < LIQUID or row["liquid"] < LIQUID or "wick" in row
             or symbol in info["seen"]):
         return
@@ -94,6 +120,7 @@ def observe(state, symbol, row, now):
     item = dict(row["first"], symbol=symbol, day=info["day"], high=row["high"], rise=row["rise"],
                 draw=row["draw"], volume=row["volume"], liquid=row["liquid"], mode=state["restart_mode"])
     info["seen"].append(symbol)
+    info.setdefault("pending_break", {})[symbol] = item
     info["selected"] = info.get("selected", 0)+1
     info["recent"].append(item)
     del info["recent"][:-30]
@@ -103,7 +130,7 @@ def observe(state, symbol, row, now):
 
 
 def refresh(state, history, quarter, now):
-    """Reuse the full panel. The candle ending at 00:00 belongs to the previous JST day."""
+    """Reuse the full panel. The candle ending at 00:00 belongs to the previous Beijing day."""
     info = state.setdefault("restart", dict(recent=[]))
     day = midnight(quarter)
     if info.get("day") != day:
@@ -112,7 +139,7 @@ def refresh(state, history, quarter, now):
                 if historical_identity(symbol, quarter)["allowed"]:
                     row = snapshot(info["pool"][symbol], history[symbol][1], day-DAY, quarter)
                     observe(state, symbol, row, now)
-        info.update(day=day, pool={}, seen=[], checked=[], batch=BATCH)
+        info.update(day=day, pool={}, seen=[], checked=[], pending_break={}, batch=BATCH)
     info.update(quarter=quarter, watch=[], context={}, todo=[], retries={}, batch=BATCH)
     elapsed = (quarter-day)//FIVE
     for symbol, (listed, bars) in history.items():
@@ -135,18 +162,22 @@ def refresh(state, history, quarter, now):
     info["todo"].sort()
 
 
+def tracking(info):
+    return set(info.get("pending_break", {})) & info["context"].keys()
+
+
 def due(state, now):
     info = state.get("restart", {})
     q = now//Q*Q
-    if info.get("quarter") != q or now == q:
+    if info.get("quarter") != q or info.get("day") != midnight(now) or now == q:
         return False
     if now % FIVE:
         return bool(info["todo"])
-    return bool(info["watch"])
+    return bool(info["watch"] or tracking(info))
 
 
 def bootstrap(info, feed, deadline):
-    """After 08:00 JST, a cold 32h panel cannot cover yesterday. Bound idle work."""
+    """After 08:00 Beijing, a cold 32h panel cannot cover yesterday. Bound idle work."""
     symbols = info["todo"][:info["batch"]]
     day = info["day"]
     try:
@@ -186,16 +217,18 @@ def scan(state, feed, now, clock, shared, idle):
         if clock() >= deadline:
             raise TimeoutError("Late restart scan")
         # At +10 use both bars against the same quarter, even if +5 was missed.
-        for symbol in info["watch"].copy():
+        for symbol in sorted(set(info["watch"]) | tracking(info)):
             if symbol not in batch:
                 continue
             row = advance(info["context"][symbol], batch[symbol], now)
-            if "first" in row or "wick" in row:
+            if symbol in info["pending_break"]:
+                confirm_break(state, symbol, row, now)
+            elif "first" in row or "wick" in row:
                 info["watch"].remove(symbol)
                 observe(state, symbol, row, now)
 
     consume(data)
-    missing = sorted(set(info["watch"])-data.keys())
+    missing = sorted((set(info["watch"]) | tracking(info))-data.keys())
     if missing and idle and not state["outbox"]:
         extra = feed.lite_bars(missing, now, count, deadline)
         consume(extra)
@@ -207,7 +240,7 @@ def scan(state, feed, now, clock, shared, idle):
 def freeze(state, now):
     """Capture trend only at confirmation, independent of next minute's opening."""
     info = state.get("restart", {})
-    if info.get("quarter") != now//Q*Q:
+    if info.get("quarter") != now//Q*Q or info.get("day") != midnight(now):
         return
     info["confirmed"] = {}
     if not state["pending"]:
@@ -254,13 +287,17 @@ def annotate(item, row, state):
 
 def status(state, stamp):
     info = state.get("restart", {})
-    counters = ("selected", "expired", "incomplete", "failures", "suppressed")
+    counters = ("selected", "expired", "incomplete", "failures", "suppressed",
+                "breaks", "break_missed", "break_expired", "break_suppressed")
     return dict(mode=state.get("restart_mode", "off"),
-                day_jst=stamp(info["day"]) if "day" in info else None,
+                day_bjt=stamp(info["day"]) if "day" in info else None,
                 quarter=info.get("quarter"), profiles=len(info.get("pool", {})),
                 pending_history=len(info.get("todo", [])),
                 deferred_history=sorted(s for s, n in info.get("retries", {}).items() if n >= 3),
                 watching=sorted(info.get("watch", [])),
+                tracking=sorted(info.get("pending_break", {})),
+                recent_breaks=info.get("recent_breaks", [])[-5:],
+                break_output=sum(e["kind"] == "restart_break" for e in state.get("events", [])),
                 today=len(info.get("seen", [])), recent=info.get("recent", [])[-5:],
                 output=sum(e["kind"] == "restart" for e in state.get("events", [])),
                 error=info.get("error"), **{k: info.get(k, 0) for k in counters})
