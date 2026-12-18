@@ -6,6 +6,7 @@ import time
 
 from beijing import ZONE, day_number, midnight, stamp
 import entry_grade as G
+import extended_retest as X
 import first_move as F
 import lite_radar as L
 import radar_link
@@ -467,7 +468,7 @@ def restart_tick(state, feed, now, clock, history, shared, idle):
 
 
 def tick(state, feed, now, *, clock=now_ms, prealerts=True, watch_b=False, lite="off",
-         restart="off", guide=None, cap=None, recheck=False):
+         restart="off", guide=None, cap=None, recheck=False, extended="off"):
     """Consume a single minute. Catch up exits, but never backfill missed entries."""
     if now % MINUTE:
         raise ValueError("Expected a minute boundary")
@@ -589,6 +590,7 @@ def tick(state, feed, now, *, clock=now_ms, prealerts=True, watch_b=False, lite=
         shared = lite_tick(state, feed, now, lite, clock)
     if restart != "off" and str(quarter) in panels:
         restart_tick(state, feed, now, clock, history, shared, not errors and not state["outbox"])
+    X.tick(state, feed, now, clock, extended, guide, not errors)
     expire(state, now, inclusive=True)
     state["last"] = now
     state["retry_after"] = feed.retry_after
@@ -607,7 +609,7 @@ def status(state):
     return dict(timezone=ZONE.key, last_tick=state["last"], last_panel=panel.get("at"), symbols=panel.get("count"),
                 last_tick_bjt=stamp(state["last"]) if state["last"] else None,
                 last_panel_bjt=stamp(panel["at"]) if panel.get("at") else None,
-                lite_radar=L.status(state, stamp),
+                lite_radar=L.status(state, stamp), extended_retest=X.status(state),
                 restart_watch=W.status(state, stamp), risk_guide=state.get("risk_guide"),
                 risk_cap=state.get("risk_cap"),
                 radar_contexts=len(linked), radar_matches=len(matches),

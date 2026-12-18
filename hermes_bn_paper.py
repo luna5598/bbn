@@ -12,6 +12,7 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent/"research/alpha_marketwide_2026"))
 from beijing import stamp
+import extended_retest as X
 from hermes_bn_marketwide import configure_proxy
 from paper_feed import PublicFeed, now_ms
 from paper_runner import MINUTE, due, initial, migrate_calendar, status, tick
@@ -25,13 +26,15 @@ def save(path, state):
     tmp.replace(path)
 
 
-def emit(path, state, *, restart=None, recheck=None):
+def emit(path, state, *, restart=None, recheck=None, extended=None):
     if not state["outbox"]:
         return False
     ready = now_ms()
     # Manual observations expire at the end of their reference minute.
     fresh = []
     for item in state["outbox"]:
+        if item["kind"] in X.KINDS and not X.allow_output(state, item, ready, extended):
+            continue
         if item["kind"] in ("restart", "restart_break", "restart_recheck"):
             mode = state.get("restart_mode") if restart is None else restart
             enabled = state.get("restart_recheck") if recheck is None else recheck
@@ -66,7 +69,7 @@ def emit(path, state, *, restart=None, recheck=None):
         save(path, state)
         return False
     label = stamp(ready, seconds=True)
-    manual = ("watch_b", "lite", "restart", "restart_break", "restart_recheck")
+    manual = ("watch_b", "lite", "restart", "restart_break", "restart_recheck")+X.KINDS
     channel = "人工观察" if all(e["kind"] in manual for e in fresh) else "模拟盘"
     lines = [f"BBN Alpha {channel} · {label} 北京时间"]
     for item in state["outbox"]:
@@ -115,15 +118,15 @@ def claim(path, directory, at):
 
 
 def process(path, state, at, prealerts, watch_b, market_root, lite, restart="off", guide=None, cap=None,
-            recheck=False):
-    emitted = emit(path, state, restart=restart, recheck=recheck)
+            recheck=False, extended="off"):
+    emitted = emit(path, state, restart=restart, recheck=recheck, extended=extended)
     if not due(state, at, prealerts=prealerts, lite=lite, restart=restart):
         return
     # Allow a just-closed candle to become available. Never shift the signal clock.
     time.sleep(max(0, (at+2000-now_ms())/1000))
     configure_proxy()
     errors = tick(state, PublicFeed(lite=lite != "off"), at, prealerts=prealerts,
-                  watch_b=watch_b, lite=lite, restart=restart, guide=guide, cap=cap, recheck=recheck)
+                  watch_b=watch_b, lite=lite, restart=restart, guide=guide, cap=cap, recheck=recheck, extended=extended)
     link_alerts(state["outbox"], market_root)
     save(path, state)
     emitted = emit(path, state) or emitted
@@ -136,7 +139,7 @@ def process(path, state, at, prealerts, watch_b, market_root, lite, restart="off
 
 
 def run(directory, *, prealerts=True, watch_b=False, report=False, skips=False, isolated=False, lite="off",
-        restart="off", guide=None, cap=None, recheck=False):
+        restart="off", guide=None, cap=None, recheck=False, extended="off"):
     directory = directory.expanduser().resolve()
     directory.mkdir(exist_ok=True, parents=True)
     path = directory/"paper.json"
@@ -169,7 +172,7 @@ def run(directory, *, prealerts=True, watch_b=False, report=False, skips=False, 
             if claim(lease, directory, at):
                 market_root = directory if isolated else Path(os.environ.get("BN_STATE_DIR", root))
                 return process(path, state, at, prealerts, watch_b, market_root, lite, restart, guide, cap,
-                               recheck=recheck)
+                               recheck=recheck, extended=extended)
 
 
 def main():
@@ -188,13 +191,15 @@ def main():
                         help="Watch Beijing-day pullbacks and confirmed breaks of yesterday's high. No orders.")
     parser.add_argument("--restart-recheck", action="store_true",
                         help="Recheck the next five-minute close once after a restart breakout")
+    parser.add_argument("--extended-retest", choices=("off", "log", "notify"), default="off",
+                        help="Observe extra weak-market retests and breakouts separately. No orders.")
     group = parser.add_argument_group("USDT risk references and optional paper stop limit")
-    group.add_argument("--risk-guide", action="store_true", help="Show manual examples on A/B and restart break messages")
+    group.add_argument("--risk-guide", action="store_true", help="Show manual examples on A/B and breakout confirmations")
     group.add_argument("--risk-cap", action="store_true",
                        help="Limit initial risk on new paper positions and B examples after grading")
     group.add_argument("--margin-u", type=float, help="Example margin (default 250)")
     group.add_argument("--leverage", type=float, help="Example leverage (default 5)")
-    group.add_argument("--risk-u", type=float, help="Loss budget, applied only with --risk-cap (default 75)")
+    group.add_argument("--risk-u", type=float, help="Loss budget for manual examples and optional paper cap (default 75)")
     group.add_argument("--breakeven-u", type=float, help="Profit to move stop to cost (default 25)")
     group.add_argument("--lock-trigger-u", type=float, help="Profit to start locking gains (default 100)")
     group.add_argument("--lock-u", type=float, help="Profit to protect (default 50)")
@@ -219,7 +224,8 @@ def main():
     try:
         return run(args.state or default, prealerts=not args.no_prealerts, watch_b=args.watch_b, report=args.status,
                    skips=args.skips, isolated=args.isolated, lite=args.lite_radar,
-                   restart=args.restart_watch, guide=guide, cap=cap, recheck=args.restart_recheck)
+                   restart=args.restart_watch, guide=guide, cap=cap, recheck=args.restart_recheck,
+                   extended=args.extended_retest)
     except (OSError, ValueError, KeyError, TypeError) as exc:
         print(f"BBN 模拟盘运行失败 | {exc}", file=sys.stderr)
         return 1

@@ -44,6 +44,10 @@ hermes cron create '16,46 * * * *' --name bbn-alpha --script bbn-alpha.sh --no-a
 `--risk-cap` 单独启用新模拟仓位的初始风险上限，默认以 250U × 5X 估算，取原结构风险和 75U 中较小者。
 A 级和启用仓位参考的 B 级显示新鲜盘口相对首价的偏离。所有操作均为模拟或观察，不连接交易账户。
 
+可选的[扩展回踩观察](research/alpha_marketwide_2026/PAPER.md#扩展回踩观察)默认关闭。
+在原任务追加 `--extended-retest notify` 可接收弱市上破后的回踩与确认提醒，改用 `log` 仅记录。
+两阶段各自统计，不计入 A/B 评级或模拟仓位。
+
 A 级入场和 B 级观察都会附带原始放量异动、主动成交变化和首价位置。若同机运行半小时扫描，
 新版会从 `BN_STATE_DIR`（默认 `~/.hermes/state/bbn`）读取已完成的 Alpha、全市场记录并标明同向或反向。
 见[关联条件和排查方法](research/alpha_marketwide_2026/PAPER.md#关联主扫描记录)。
