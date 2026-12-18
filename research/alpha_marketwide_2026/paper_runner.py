@@ -48,7 +48,7 @@ def migrate_calendar(state):
         seen = sorted({r["symbol"] for r in info["recent"] if day <= r["at"] <= last})
         # A different prior-day high invalidates cached setups. Rebuild on the next panel.
         info.update(day=day, seen=seen, pool={}, checked=[], context={}, confirmed={}, watch=[],
-                    pending_break={}, todo=[], retries={}, quarter=None)
+                    pending_break={}, pending_recheck={}, deferred_rechecks={}, todo=[], retries={}, quarter=None)
     state["timezone"] = ZONE.key
 
 
@@ -456,8 +456,10 @@ def restart_tick(state, feed, now, clock, history, shared, idle):
         if history:
             W.refresh(state, history, now//Q*Q, now)
         W.freeze(state, now)
-        if W.due(state, now) and not feed.retry_after:
-            W.scan(state, feed, now, clock, shared, idle and not state["pending"])
+        if now % Q and W.due(state, now) and not feed.retry_after:
+            shared = W.scan(state, feed, now, clock, shared, idle and not state["pending"])
+        if state.get("restart_recheck"):
+            W.recheck(state, feed, now, clock, history, shared, idle)
     except DATA_ERRORS as exc:
         info = state.setdefault("restart", {"recent": []})
         info["failures"] = info.get("failures", 0)+1
@@ -465,7 +467,7 @@ def restart_tick(state, feed, now, clock, history, shared, idle):
 
 
 def tick(state, feed, now, *, clock=now_ms, prealerts=True, watch_b=False, lite="off",
-         restart="off", guide=None, cap=None):
+         restart="off", guide=None, cap=None, recheck=False):
     """Consume a single minute. Catch up exits, but never backfill missed entries."""
     if now % MINUTE:
         raise ValueError("Expected a minute boundary")
@@ -476,6 +478,8 @@ def tick(state, feed, now, *, clock=now_ms, prealerts=True, watch_b=False, lite=
     if lite != "off" and "lite" in state:
         L.rollover(state["lite"], now)
     state["restart_mode"] = restart
+    state["restart_recheck"] = recheck and restart != "off"
+    W.prune_rechecks(state, now)
     state["risk_guide"] = asdict(guide) if guide else None
     state["risk_cap"] = asdict(cap) if cap else None
     errors = []

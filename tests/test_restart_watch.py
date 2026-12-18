@@ -52,16 +52,159 @@ class RestartTests(unittest.TestCase):
         self.feed = RestartFeed()
         self.state = B.initial()
 
-    def step(self, *minutes, mode="notify", lite="off", guide=None):
+    def step(self, *minutes, mode="notify", lite="off", guide=None, recheck=False):
         events = []
         for m in minutes:
             at = D+m*M
             self.assertEqual(B.tick(self.state, self.feed, at, restart=mode, guide=guide,
-                                    lite=lite, watch_b=True, prealerts=False, clock=lambda: at+2000), [])
+                                    lite=lite, watch_b=True, prealerts=False, recheck=recheck,
+                                    clock=lambda: at+2000), [])
             events.extend(self.state["outbox"])
             self.state["outbox"] = []
             self.state = json.loads(json.dumps(self.state, allow_nan=False))
         return events
+
+    def prime_break(self, minute=15, **options):
+        start = D+minute*M-F
+        self.feed.data.update({D: setup(D), start: candle(start, high=102, close=101)})
+        return self.step(*range(0, minute+1, 5), recheck=True, **options)
+
+    def test_context_uses_closed_hour_only_and_break_guide_has_no_structure_stop(self):
+        self.feed.data[D-10*F] = candle(D-10*F, low=84)
+        self.feed.data[D+3*F] = candle(D+3*F, high=300)
+        early, event = self.prime_break(guide=RiskGuide(margin_u=200, risk_u=60, breakeven_u=20))
+        self.assertAlmostEqual(early["observation"]["hour_range_pct"], 100*(100-84)/94)
+        obs = event["observation"]
+        self.assertAlmostEqual(obs["hour_range_pct"], 100*(102-93)/94)
+        self.assertAlmostEqual(obs["excess_pct"], 1)
+        self.assertEqual(obs["elapsed_min"], 10)
+        self.assertIn("观察至突破 10 分钟", event["text"])
+        guide = event["risk_guide"]
+        self.assertEqual((guide["reference"], guide["reference_source"]), (101, "break_close"))
+        self.assertNotIn("initial_loss_u", guide)
+        self.assertAlmostEqual(guide["breakeven_trigger"], 101*1.02)
+        self.assertAlmostEqual(guide["lock_stop"], 101*1.05)
+        self.assertNotIn("risk_guide", early)
+        self.assertFalse(self.state["positions"] or self.state["pending"])
+
+    def test_missing_hour_does_not_block_or_invent_range_on_upgrade(self):
+        self.feed.data[D-F] = candle(D-F, volume=0)
+        self.feed.data[D] = setup(D)
+        self.feed.data[D+F] = candle(D+F, high=102, close=101)
+        early, = self.step(0, 5)
+        self.assertIsNone(early["observation"]["hour_range_pct"])
+        del self.state["restart"]["context"][SYM]["hour"]
+        event, = self.step(10, 15)
+        self.assertIn("振幅未知", event["text"])
+        self.assertNotIn("risk_guide", event)
+
+    def test_recheck_once_at_all_offsets_uses_only_next_close(self):
+        for minute, close in ((10, 100), (15, 99), (20, 102)):
+            with self.subTest(minute=minute):
+                self.setUp()
+                self.prime_break(minute)
+                at = D+minute*M
+                self.feed.data[at] = candle(at, high=110, close=close)
+                self.feed.data[at+F] = candle(at+F, high=110, close=105)
+                event, = self.step(minute+5, minute+5, minute+10, recheck=True)
+                self.assertEqual((event["kind"], event["at"]), ("restart_recheck", at+F))
+                self.assertEqual(event["observation"]["above"], close > 100)
+                self.assertEqual(event["observation"]["price"], close)
+                self.assertEqual("未站稳" in event["text"], close <= 100)
+                status = B.status(self.state)["restart_watch"]
+                self.assertEqual((status["rechecks"], status["pending_recheck"]), (1, []))
+                self.assertFalse(self.state["positions"] or self.state["pending"])
+
+    def test_recheck_keeps_original_level_across_midnight(self):
+        end = D+W.DAY
+        for t in (end-F, end):
+            self.setUp()
+            self.feed.data.update({D: setup(D), t-F: candle(t-F, high=105, close=103),
+                                   t: candle(t, high=102, close=101)})
+            events = self.step(0, 5, 1425, 1435, 1440, 1445, recheck=True)
+            self.assertEqual([e["kind"] for e in events], ["restart", "restart_break", "restart_recheck"])
+            self.assertEqual(events[-1]["at"], t+F)
+            self.assertEqual(events[-1]["observation"]["high"], 100)
+            self.assertTrue(events[-1]["observation"]["above"])
+
+    def test_log_and_disabled_rechecks_are_never_promoted(self):
+        self.assertFalse(self.prime_break(mode="log"))
+        self.assertFalse(self.step(20, recheck=True))
+        self.assertEqual(self.state["restart"]["rechecks"], 1)
+        for mode in ("notify", "off"):
+            self.setUp()
+            self.prime_break()
+            self.assertFalse(self.step(20, 30, mode=mode, recheck=False))
+            self.assertFalse(self.step(35, 45, recheck=True))
+            self.assertFalse(self.state["restart"]["pending_recheck"])
+            self.assertEqual(B.status(self.state)["restart_watch"]["rechecks"], 0)
+
+    def test_busy_recheck_recovered_from_panel_for_log_only(self):
+        self.prime_break()
+        self.feed.data[D+3*F] = candle(D+3*F, high=103, close=102)
+        self.state["outbox"] = [dict(kind="stop", at=D+4*F)]
+        with patch.object(self.feed, "lite_bars", side_effect=AssertionError("delayed a stop")):
+            self.assertEqual([e["kind"] for e in self.step(20, recheck=True)], ["stop"])
+        self.assertFalse(self.step(30, 45, recheck=True))
+        info = B.status(self.state)["restart_watch"]
+        self.assertEqual(info["last_recheck_miss"]["reason"], "busy")
+        self.assertEqual((info["rechecks"], info["recheck_missed"], info["recheck_recovered"]), (1, 1, 1))
+        check, = info["recent_rechecks"]
+        self.assertEqual((check["price"], check["at"], check["recovered_at"]), (102, D+4*F, D+6*F))
+        self.assertEqual(check["mode"], "log")
+
+    def test_recheck_uses_shared_data_and_handles_timeouts_without_blocking_other_events(self):
+        self.prime_break()
+        self.feed.data[D+3*F] = candle(D+3*F, high=103, close=102)
+        calls = len(self.feed.calls)
+        check, = self.step(20, lite="notify", recheck=True)
+        self.assertEqual(check["kind"], "restart_recheck")
+        self.assertEqual(self.feed.calls[calls:], [("batch", D+4*F, 1)])
+        self.setUp()
+        self.prime_break()
+        with patch.object(self.feed, "lite_bars", side_effect=TimeoutError("late")):
+            self.assertFalse(self.step(20, recheck=True))
+        info = B.status(self.state)["restart_watch"]
+        self.assertEqual(info["last_recheck_miss"]["reason"], "TimeoutError")
+        self.assertEqual(info["last_recheck_miss"]["time_bjt"], "09-02 00:20")
+        self.assertFalse(self.state["last_errors"])
+        self.assertFalse(self.step(30, recheck=True))
+        self.assertEqual(self.state["restart"]["recheck_recovered"], 1)
+
+    def test_recheck_never_substitutes_a_later_or_untraded_bar(self):
+        self.prime_break()
+        self.feed.data[D+3*F] = candle(D+3*F, high=103, close=101, volume=0)
+        self.assertFalse(self.step(20, 30, 45, recheck=True))
+        info = B.status(self.state)["restart_watch"]
+        self.assertEqual(info["last_recheck_miss"]["reason"], "invalid_bar")
+        self.assertFalse(info["recent_rechecks"] or info["deferred_rechecks"])
+        self.setUp()
+        self.prime_break()
+        self.assertFalse(self.step(25, 30, recheck=True))
+        info = B.status(self.state)["restart_watch"]
+        self.assertEqual(info["last_recheck_miss"]["reason"], "missed_minute")
+        self.assertEqual(info["recent_rechecks"][0]["at"], D+4*F)
+
+    def test_expired_confirmation_cancels_check_and_recheck_expires_or_is_suppressed(self):
+        with tempfile.TemporaryDirectory() as tmp, redirect_stdout(StringIO()) as output:
+            path = Path(tmp)/"paper.json"
+            _, event = self.prime_break()
+            self.state["outbox"] = [event]
+            with patch.object(cli, "now_ms", return_value=event["at"]+M):
+                self.assertFalse(cli.emit(path, self.state))
+            self.assertFalse(self.state["restart"]["pending_recheck"])
+            self.assertFalse(self.step(20, 30, recheck=True))
+            self.setUp()
+            self.prime_break()
+            event, = self.step(20, recheck=True)
+            for enabled, delay, result in ((False, 0, False), (True, M, False), (True, 2000, True)):
+                self.state["outbox"] = [event.copy()]
+                with patch.object(cli, "now_ms", return_value=event["at"]+delay):
+                    self.assertEqual(cli.emit(path, self.state, recheck=enabled), result)
+            self.assertIn("人工观察", output.getvalue())
+            info = B.status(self.state)["restart_watch"]
+            self.assertEqual((info["recheck_expired"], info["recheck_suppressed"], info["recheck_output"]),
+                             (1, 1, 1))
 
     def test_requires_later_traded_low_and_first_traded_open(self):
         y = self.feed.window(D, W.BARS)
@@ -307,6 +450,15 @@ class RestartTests(unittest.TestCase):
 
 
 class GuideTests(unittest.TestCase):
+    def test_recheck_explicit_cli_opt_in(self):
+        with patch("sys.argv", ["paper", "--restart-watch", "notify", "--restart-recheck"]), \
+                patch.object(cli, "run") as run:
+            cli.main()
+        self.assertTrue(run.call_args.kwargs["recheck"])
+        with patch("sys.argv", ["paper", "--restart-recheck"]), redirect_stderr(StringIO()), \
+                self.assertRaises(SystemExit):
+            cli.main()
+
     def test_power_short_and_mirrored_long(self):
         for side, sign in (("空", -1), ("多", 1)):
             item = dict(text="")

@@ -45,23 +45,38 @@ class RiskGuide(RiskCap):
             raise ValueError("Check ordered profit thresholds against the nominal amount")
 
     def annotate(self, item, row):
-        opened = row["opened"]
+        self._append(item, row["opened"], row["side"],
+                     row.get("risk_cap", {}).get("structure_risk", row["risk"]))
+
+    def annotate_break(self, item, close):
+        """A confirmed breakout is a price reference only, without a structure stop."""
+        self._append(item, close, "多", None)
+
+    def _append(self, item, opened, side, structure):
         nominal = self.margin_u*self.leverage
-        direction = 1 if row["side"] == "多" else -1
+        direction = 1 if side == "多" else -1
 
         def target(profit):
             return opened*(1+direction*profit/nominal)
 
-        loss = row.get("risk_cap", {}).get("structure_risk", row["risk"])/opened*nominal
         prices = dict(breakeven_trigger=target(self.breakeven_u), lock_trigger=target(self.lock_trigger_u),
                       lock_stop=target(self.lock_u), reduce_threshold=target(self.reduce_u))
-        if not all(map(isfinite, (loss, *prices.values()))):
+        if not all(map(isfinite, prices.values())):
             return
-        item["risk_guide"] = dict(**asdict(self), **prices, reference=opened, initial_loss_u=loss)
-        limit = "，超预算" if loss > self.risk_u else ""
+        guide = dict(**asdict(self), **prices, reference=opened)
+        if structure is None:
+            guide.update(reference_source="break_close", side=side)
+            note = "假设按突破收盘价做多，非成交价"
+        else:
+            loss = structure/opened*nominal
+            if not isfinite(loss):
+                return
+            guide["initial_loss_u"] = loss
+            limit = "，超预算" if loss > self.risk_u else ""
+            note = f"到原结构失效位约亏 {loss:.2f}U（预算 {self.risk_u:g}U{limit}）"
+        item["risk_guide"] = guide
         item["text"] += (
-            f"\n手动参考｜{self.margin_u:g}U × {self.leverage:g}X · 到原结构失效位约亏 {loss:.2f}U"
-            f"（预算 {self.risk_u:g}U{limit}）"
+            f"\n手动参考｜{self.margin_u:g}U × {self.leverage:g}X · {note}"
             f"\n+{self.breakeven_u:g}U @ {prices['breakeven_trigger']:.9g} → 保本 {opened:.9g}"
             f"\n+{self.lock_trigger_u:g}U @ {prices['lock_trigger']:.9g} → 锁 +{self.lock_u:g}U @ {prices['lock_stop']:.9g}"
             f"\n超过 +{self.reduce_u:g}U（参考价 {prices['reduce_threshold']:.9g}）考虑减仓 · 未计费用和滑点")

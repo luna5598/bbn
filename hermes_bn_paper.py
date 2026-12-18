@@ -25,22 +25,27 @@ def save(path, state):
     tmp.replace(path)
 
 
-def emit(path, state, *, restart=None):
+def emit(path, state, *, restart=None, recheck=None):
     if not state["outbox"]:
         return False
     ready = now_ms()
     # Manual observations expire at the end of their reference minute.
     fresh = []
     for item in state["outbox"]:
-        if item["kind"] in ("restart", "restart_break"):
+        if item["kind"] in ("restart", "restart_break", "restart_recheck"):
             mode = state.get("restart_mode") if restart is None else restart
-            if ready >= item["at"]+MINUTE or mode != "notify":
+            enabled = state.get("restart_recheck") if recheck is None else recheck
+            disabled = item["kind"] == "restart_recheck" and not enabled
+            if ready >= item["at"]+MINUTE or mode != "notify" or disabled:
                 info = state.setdefault("restart", {"recent": []})
                 key = "expired" if ready >= item["at"]+MINUTE else "suppressed"
-                if item["kind"] == "restart_break":
-                    key = "break_"+key
+                if item["kind"] == "restart_recheck":
+                    key = "recheck_"+key
                 else:
-                    waiting = info.get("pending_break", {})
+                    is_break = item["kind"] == "restart_break"
+                    if is_break:
+                        key = "break_"+key
+                    waiting = info.get("pending_recheck" if is_break else "pending_break", {})
                     if waiting.get(item["symbol"], {}).get("at") == item["at"]:
                         del waiting[item["symbol"]]
                 info[key] = info.get(key, 0)+1
@@ -61,7 +66,7 @@ def emit(path, state, *, restart=None):
         save(path, state)
         return False
     label = stamp(ready, seconds=True)
-    manual = ("watch_b", "lite", "restart", "restart_break")
+    manual = ("watch_b", "lite", "restart", "restart_break", "restart_recheck")
     channel = "人工观察" if all(e["kind"] in manual for e in fresh) else "模拟盘"
     lines = [f"BBN Alpha {channel} · {label} 北京时间"]
     for item in state["outbox"]:
@@ -109,15 +114,16 @@ def claim(path, directory, at):
     return True
 
 
-def process(path, state, at, prealerts, watch_b, market_root, lite, restart="off", guide=None, cap=None):
-    emitted = emit(path, state, restart=restart)
+def process(path, state, at, prealerts, watch_b, market_root, lite, restart="off", guide=None, cap=None,
+            recheck=False):
+    emitted = emit(path, state, restart=restart, recheck=recheck)
     if not due(state, at, prealerts=prealerts, lite=lite, restart=restart):
         return
     # Allow a just-closed candle to become available. Never shift the signal clock.
     time.sleep(max(0, (at+2000-now_ms())/1000))
     configure_proxy()
     errors = tick(state, PublicFeed(lite=lite != "off"), at, prealerts=prealerts,
-                  watch_b=watch_b, lite=lite, restart=restart, guide=guide, cap=cap)
+                  watch_b=watch_b, lite=lite, restart=restart, guide=guide, cap=cap, recheck=recheck)
     link_alerts(state["outbox"], market_root)
     save(path, state)
     emitted = emit(path, state) or emitted
@@ -130,7 +136,7 @@ def process(path, state, at, prealerts, watch_b, market_root, lite, restart="off
 
 
 def run(directory, *, prealerts=True, watch_b=False, report=False, skips=False, isolated=False, lite="off",
-        restart="off", guide=None, cap=None):
+        restart="off", guide=None, cap=None, recheck=False):
     directory = directory.expanduser().resolve()
     directory.mkdir(exist_ok=True, parents=True)
     path = directory/"paper.json"
@@ -162,7 +168,8 @@ def run(directory, *, prealerts=True, watch_b=False, report=False, skips=False, 
             at = now_ms()//MINUTE*MINUTE
             if claim(lease, directory, at):
                 market_root = directory if isolated else Path(os.environ.get("BN_STATE_DIR", root))
-                return process(path, state, at, prealerts, watch_b, market_root, lite, restart, guide, cap)
+                return process(path, state, at, prealerts, watch_b, market_root, lite, restart, guide, cap,
+                               recheck=recheck)
 
 
 def main():
@@ -179,8 +186,10 @@ def main():
                         help="Optional early five-minute observations. Log locally or notify for manual review.")
     parser.add_argument("--restart-watch", choices=("off", "log", "notify"), default="off",
                         help="Watch Beijing-day pullbacks and confirmed breaks of yesterday's high. No orders.")
+    parser.add_argument("--restart-recheck", action="store_true",
+                        help="Recheck the next five-minute close once after a restart breakout")
     group = parser.add_argument_group("USDT risk references and optional paper stop limit")
-    group.add_argument("--risk-guide", action="store_true", help="Show manual examples on A/B messages")
+    group.add_argument("--risk-guide", action="store_true", help="Show manual examples on A/B and restart break messages")
     group.add_argument("--risk-cap", action="store_true",
                        help="Limit initial risk on new paper positions and B examples after grading")
     group.add_argument("--margin-u", type=float, help="Example margin (default 250)")
@@ -191,6 +200,8 @@ def main():
     group.add_argument("--lock-u", type=float, help="Profit to protect (default 50)")
     group.add_argument("--reduce-u", type=float, help="Consider reducing above this profit (default 200)")
     args = parser.parse_args()
+    if args.restart_recheck and args.restart_watch == "off":
+        parser.error("--restart-recheck requires --restart-watch log or notify")
     settings = {f.name: getattr(args, f.name) for f in fields(RiskGuide) if getattr(args, f.name) is not None}
     sizing = {f.name: settings[f.name] for f in fields(RiskCap) if f.name in settings}
     if sizing and not (args.risk_guide or args.risk_cap):
@@ -208,7 +219,7 @@ def main():
     try:
         return run(args.state or default, prealerts=not args.no_prealerts, watch_b=args.watch_b, report=args.status,
                    skips=args.skips, isolated=args.isolated, lite=args.lite_radar,
-                   restart=args.restart_watch, guide=guide, cap=cap)
+                   restart=args.restart_watch, guide=guide, cap=cap, recheck=args.restart_recheck)
     except (OSError, ValueError, KeyError, TypeError) as exc:
         print(f"BBN 模拟盘运行失败 | {exc}", file=sys.stderr)
         return 1
