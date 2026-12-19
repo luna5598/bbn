@@ -12,6 +12,7 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent/"research/alpha_marketwide_2026"))
 from beijing import stamp
+import continuation_watch as C
 import extended_retest as X
 from hermes_bn_marketwide import configure_proxy
 from paper_feed import PublicFeed, now_ms
@@ -26,7 +27,8 @@ def save(path, state):
     tmp.replace(path)
 
 
-def emit(path, state, *, restart=None, recheck=None, extended=None):
+def emit(path, state, *, restart=None, recheck=None, extended=None, continuation=None,
+         lite=None, watch_b=None, prealerts=None):
     if not state["outbox"]:
         return False
     ready = now_ms()
@@ -53,23 +55,34 @@ def emit(path, state, *, restart=None, recheck=None, extended=None):
                         del waiting[item["symbol"]]
                 info[key] = info.get(key, 0)+1
                 continue
-        if item["kind"] == "lite" and ready >= item["at"]+MINUTE:
-            info = state.setdefault("lite", {})
-            info["expired"] = info.get("expired", 0)+1
+        expired = ready >= item["at"]+MINUTE
+        if item["kind"] in C.KINDS:
+            info = state["continuation"]
+            mode = info["mode"] if continuation is None else continuation
+            if expired or mode != "notify":
+                C.count(info, "stale_output" if expired else "suppressed")
+                continue
+        if item["kind"] == "warning" and prealerts is False:
             continue
-        if item["kind"] == "watch_b" and ready >= item["at"]+MINUTE:
-            state["watch_b_expired"] = state.get("watch_b_expired", 0)+1
+        if item["kind"] == "lite" and (expired or lite in ("off", "log")):
+            info = state.setdefault("lite", {})
+            key = "expired" if expired else "suppressed"
+            info[key] = info.get(key, 0)+1
+            continue
+        if item["kind"] == "watch_b" and (expired or watch_b is False):
+            key = "watch_b_expired" if expired else "watch_b_suppressed"
+            state[key] = state.get(key, 0)+1
             last = state.get("watch_b_last", {})
             if last.get(item["symbol"]) == item["at"]:
                 del last[item["symbol"]]
-        else:
-            fresh.append(item)
+            continue
+        fresh.append(item)
     state["outbox"] = fresh
     if not fresh:
         save(path, state)
         return False
     label = stamp(ready, seconds=True)
-    manual = ("watch_b", "lite", "restart", "restart_break", "restart_recheck")+X.KINDS
+    manual = ("watch_b", "lite", "restart", "restart_break", "restart_recheck")+X.KINDS+C.KINDS
     channel = "人工观察" if all(e["kind"] in manual for e in fresh) else "模拟盘"
     lines = [f"BBN Alpha {channel} · {label} 北京时间"]
     for item in state["outbox"]:
@@ -118,15 +131,17 @@ def claim(path, directory, at):
 
 
 def process(path, state, at, prealerts, watch_b, market_root, lite, restart="off", guide=None, cap=None,
-            recheck=False, extended="off"):
-    emitted = emit(path, state, restart=restart, recheck=recheck, extended=extended)
-    if not due(state, at, prealerts=prealerts, lite=lite, restart=restart):
+            recheck=False, extended="off", continuation="off"):
+    emitted = emit(path, state, restart=restart, recheck=recheck, extended=extended,
+                   continuation=continuation, lite=lite, watch_b=watch_b, prealerts=prealerts)
+    if not due(state, at, prealerts=prealerts, lite=lite, restart=restart, continuation=continuation):
         return
     # Allow a just-closed candle to become available. Never shift the signal clock.
     time.sleep(max(0, (at+2000-now_ms())/1000))
     configure_proxy()
     errors = tick(state, PublicFeed(lite=lite != "off"), at, prealerts=prealerts,
-                  watch_b=watch_b, lite=lite, restart=restart, guide=guide, cap=cap, recheck=recheck, extended=extended)
+                  watch_b=watch_b, lite=lite, restart=restart, guide=guide, cap=cap, recheck=recheck,
+                  extended=extended, continuation=continuation)
     link_alerts(state["outbox"], market_root)
     save(path, state)
     emitted = emit(path, state) or emitted
@@ -139,7 +154,7 @@ def process(path, state, at, prealerts, watch_b, market_root, lite, restart="off
 
 
 def run(directory, *, prealerts=True, watch_b=False, report=False, skips=False, isolated=False, lite="off",
-        restart="off", guide=None, cap=None, recheck=False, extended="off"):
+        restart="off", guide=None, cap=None, recheck=False, extended="off", continuation="off"):
     directory = directory.expanduser().resolve()
     directory.mkdir(exist_ok=True, parents=True)
     path = directory/"paper.json"
@@ -172,7 +187,7 @@ def run(directory, *, prealerts=True, watch_b=False, report=False, skips=False, 
             if claim(lease, directory, at):
                 market_root = directory if isolated else Path(os.environ.get("BN_STATE_DIR", root))
                 return process(path, state, at, prealerts, watch_b, market_root, lite, restart, guide, cap,
-                               recheck=recheck, extended=extended)
+                               recheck=recheck, extended=extended, continuation=continuation)
 
 
 def main():
@@ -193,6 +208,8 @@ def main():
                         help="Recheck the next five-minute close once after a restart breakout")
     parser.add_argument("--extended-retest", choices=("off", "log", "notify"), default="off",
                         help="Observe extra weak-market retests and breakouts separately. No orders.")
+    parser.add_argument("--continuation-watch", choices=("off", "log", "notify"), default="off",
+                        help="Observe strong-market pauses and volume breaks on 1m and 5m closes. No orders.")
     group = parser.add_argument_group("USDT risk references and optional paper stop limit")
     group.add_argument("--risk-guide", action="store_true", help="Show manual examples on A/B and breakout confirmations")
     group.add_argument("--risk-cap", action="store_true",
@@ -225,7 +242,7 @@ def main():
         return run(args.state or default, prealerts=not args.no_prealerts, watch_b=args.watch_b, report=args.status,
                    skips=args.skips, isolated=args.isolated, lite=args.lite_radar,
                    restart=args.restart_watch, guide=guide, cap=cap, recheck=args.restart_recheck,
-                   extended=args.extended_retest)
+                   extended=args.extended_retest, continuation=args.continuation_watch)
     except (OSError, ValueError, KeyError, TypeError) as exc:
         print(f"BBN 模拟盘运行失败 | {exc}", file=sys.stderr)
         return 1

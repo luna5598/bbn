@@ -155,7 +155,7 @@ def annotate(item, row, state, stamp):
 
 def status(state, stamp):
     info = state.get("lite", {})
-    counters = ("completed", "failures", "track_failures", "selected", "checked", "matched", "to_ab", "expired")
+    counters = ("completed", "failures", "track_failures", "selected", "checked", "matched", "to_ab", "expired", "suppressed")
     return dict(mode=state.get("lite_mode", "off"), last_scan=info.get("scan_at"),
                 symbols=info.get("symbols"), error=info.get("error"), track_error=info.get("track_error"),
                 last_day_bjt=stamp(day_start(info["day"])) if "day" in info else None,

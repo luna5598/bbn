@@ -23,6 +23,7 @@ from lite_radar import baseline
 from replay_entries import candidate_frames, rank_frames
 from snapshot_study import aggregate, listing
 
+DATA_ERRORS = (ValueError, OSError, KeyError, TypeError, IndexError, OverflowError, IncompleteRead)
 OI_URL = "https://fapi.binance.com/futures/data/openInterestHist"
 OPEN_BACKOFF = (0, 1, 2, 4)  # seconds before each attempt, including the first
 OPEN_WINDOW_MS = 10_000
