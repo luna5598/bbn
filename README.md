@@ -34,7 +34,7 @@ hermes cron create '16,46 * * * *' --name bbn-alpha --script bbn-alpha.sh --no-a
 满足主动成交条件的 B 级信号只供人工观察，不占模拟仓位，不发送后续止损或退出提醒。
 
 可选的[轻量异动雷达](research/alpha_marketwide_2026/LITE_RADAR.md)在两个完整扫描之间检查第 5 和第 10 分钟。
-给原任务加 `--lite-radar log` 可只做记录，改为 `--lite-radar notify` 才推送异动。默认关闭，不影响原策略分级。
+给原任务加 `--lite-radar log` 可只做记录，改为 `--lite-radar notify` 才推送异动。按北京时间每天最多选中 20 条，同币冷却 30 分钟。默认关闭，不影响原策略分级。
 
 可选的[二次启动观察与仓位参考](research/alpha_marketwide_2026/RESTART_WATCH.md)也沿用原任务。
 本分支的扫描和提醒统一使用北京时间。每日名额和昨日高点在北京时间 00:00 切换。

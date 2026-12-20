@@ -5,7 +5,7 @@ from beijing import day_number, day_start
 from fetch_market import FIVE, Q
 
 COOLDOWN = 2*Q
-DAILY_LIMIT = 10
+DAILY_LIMIT = 20
 MINUTE = 60_000
 
 
@@ -156,7 +156,7 @@ def annotate(item, row, state, stamp):
 def status(state, stamp):
     info = state.get("lite", {})
     counters = ("completed", "failures", "track_failures", "selected", "checked", "matched", "to_ab", "expired", "suppressed")
-    return dict(mode=state.get("lite_mode", "off"), last_scan=info.get("scan_at"),
+    return dict(mode=state.get("lite_mode", "off"), daily_limit=DAILY_LIMIT, last_scan=info.get("scan_at"),
                 symbols=info.get("symbols"), error=info.get("error"), track_error=info.get("track_error"),
                 last_day_bjt=stamp(day_start(info["day"])) if "day" in info else None,
                 last_day_count=info.get("count", 0), recent=info.get("recent", [])[-5:],

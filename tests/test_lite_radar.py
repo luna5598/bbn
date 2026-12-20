@@ -101,6 +101,21 @@ class LiteTests(unittest.TestCase):
         self.assertEqual(self.step(16*60, 16*60+5)[0]["symbol"], SYM)
         self.assertEqual(self.state["lite"]["count"], 1)
 
+    def test_existing_ten_selections_can_continue_until_twenty(self):
+        self.step(0)
+        self.state["lite"] = dict(day=L.day_number(T), count=10, last={}, recent=[])
+        self.assertTrue(L.due(self.state, T+5*M))
+        self.assertEqual(len(self.step(5)), 1)
+        self.assertEqual(self.state["lite"]["count"], 11)
+        self.state["lite"]["count"] = 19
+        self.assertEqual(len(self.step(10)), 1)
+        self.step(15)
+        self.assertFalse(L.due(self.state, T+20*M))
+        self.assertFalse(self.step(20, 30, 35))
+        summary = B.status(self.state)["lite_radar"]
+        self.assertEqual((summary["daily_limit"], summary["last_day_count"]), (20, 20))
+        self.assertEqual(replay.DAILY_LIMIT, 20)
+
     def test_tracking_is_silent_and_links_only_to_the_correct_impulse(self):
         self.step(0, 5)
         self.assertFalse(self.step(6))
