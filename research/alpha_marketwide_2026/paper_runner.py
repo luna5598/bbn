@@ -9,6 +9,7 @@ import entry_grade as G
 import extended_retest as X
 import first_move as F
 import lite_radar as L
+import paper_timing as timing
 import radar_link
 import regime_check as R
 import restart_watch as W
@@ -69,7 +70,7 @@ def read_book(feed, symbol, now, clock, deadline):
     try:
         book = bounded_call(min(1.5, (deadline-clock())/1000), feed.book, symbol)
         seen = clock()
-        if (book and seen < deadline and book["time"] >= now and -2000 <= seen-book["time"] <= 10_000
+        if (book and seen < deadline and timing.fresh_quote(now, seen, book["time"])
                 and 0 < book["bid"] <= book["ask"] and isfinite(book["ask"])):
             return book
     except DATA_ERRORS:
@@ -89,13 +90,7 @@ def drift(row):
 
 
 def quote_note(row):
-    ref = drift(row)
-    if not ref:
-        return "无新鲜盘口，偏离未知"
-    side = "卖一" if ref["side"] == "ask" else "买一"
-    caution = " · 顺向，留意追价" if round(ref["directional_pct"], 2) > 0 else ""
-    return (f"{stamp(ref['time'], seconds=True)} {side} {ref['price']:.9g}"
-            f" · 较首价 {ref['change_pct']:+.2f}%{caution}")
+    return timing.quote_text(drift(row))
 
 
 def flow_share(row):
@@ -136,15 +131,14 @@ def render(event):
         return title+f"提前预警 · {ROUTE[r['route']]}\n观察线 {r['line']:.9g}，等待确认"
     if kind == "watch_b":
         reason = "止损距离超过 1 ATR" if r["side"] == "空" else "末分钟未同时收阳并突破前一分钟高点"
-        book = "\n"+quote_note(r) if "book" in r else ""
         return (f"B 级观察｜偏{r['side']}｜{r['symbol']}｜{ROUTE[r['route']]}\n"
                 f"确认 {stamp(r['decision_ts'])} 北京时间 · 参考首价 {r['opened']:.9g}"
-                f" · 结构失效参考 {invalidation(r):.9g}{book}\n{context_note(r)}\n"
+                f" · 结构失效参考 {invalidation(r):.9g}\n{context_note(r)}\n"
                 f"{reason} · 仅供人工判断，不计入模拟仓位")
     if kind == "entry":
         return (title+f"A 级开仓 · {ROUTE[r['route']]}\n确认 {stamp(r['decision_ts'])} 北京时间"
-                f" · 模拟价 {r['opened']:.9g}\n{quote_note(r)}\n止损 {price(r, -1):.9g}"
-                f" · 1分钟收盘达 +1R 保本 {price(r, 1):.9g} · 首价采集延迟 {r['lag_ms']/1000:.1f} 秒")
+                f" · 模拟首价 {r['opened']:.9g}\n止损 {price(r, -1):.9g}"
+                f" · 1分钟收盘达 +1R 保本 {price(r, 1):.9g}")
     if kind == "stop":
         stop = r["stop"]
         return title+("移至成本" if not stop else f"跟踪至 +{stop:g}R")+f" · 止损 {price(r, stop):.9g}"
@@ -399,12 +393,13 @@ def record(state, kind, row, at, guide=None):
     if kind == "entry" and (state.get("watch_b_enabled") or "radar" in item):
         item["text"] += "\n"+context_note(row)
     if kind == "watch_b":
-        item.update(side=row["side"], route=row["route"], decision_ts=row["decision_ts"],
-                    line=row["line"], reference=row["opened"], invalidation=invalidation(row),
-                    flow_share=flow_share(row))
+        item.update(line=row["line"], flow_share=flow_share(row))
     if kind in ("entry", "watch_b") and state.get("lite_mode", "off") != "off":
         L.annotate(item, row, state, stamp)
     if kind in ("entry", "watch_b"):
+        item.update(side=row["side"], route=row["route"], decision_ts=row["decision_ts"],
+                    reference=row["opened"], invalidation=invalidation(row),
+                    timing=dict(observed_ts=row["observed_ts"]))
         if "book" in row:
             item["drift"] = drift(row)
         if state.get("restart_mode", "off") != "off":
@@ -628,6 +623,7 @@ def status(state):
                 watch_b_output=sum(e["kind"] == "watch_b" for e in events),
                 watch_b_suppressed=state.get("watch_b_suppressed", 0),
                 watch_b_expired=state.get("watch_b_expired", 0),
+                entry_timing=timing.timing_status(events),
                 recent_entries=state.get("entry_checks", [])[-6:],
                 recent_skips=state.get("skip_log", [])[-10:],
                 expired_candidates=state.get("expired_candidates", 0),

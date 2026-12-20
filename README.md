@@ -42,7 +42,9 @@ hermes cron create '16,46 * * * *' --name bbn-alpha --script bbn-alpha.sh --no-a
 确认时显示观察耗时、收盘价相对昨高的偏离和近一小时振幅。加 `--restart-recheck` 可在下一根 5 分钟线收盘时复核一次。
 `--risk-guide` 在 A/B 和突破确认中展示手动保护价，突破按确认收盘价估算。
 `--risk-cap` 单独启用新模拟仓位的初始风险上限，默认以 250U × 5X 估算，取原结构风险和 75U 中较小者。
-A 级和启用仓位参考的 B 级显示新鲜盘口相对首价的偏离。所有操作均为模拟或观察，不连接交易账户。
+A/B 提醒自动显示首价采集和脚本输出延迟。A 级以及启用仓位参考或风险上限的 B 级显示新鲜盘口相对首价的顺向偏离。
+达到 1% 时提示追价风险，不屏蔽信号。`--status` 可查[入场时效及止损组合研究](research/alpha_marketwide_2026/PAPER.md#ab-入场时效)。
+所有操作均为模拟或观察，不连接交易账户。
 
 可选的[扩展回踩观察](research/alpha_marketwide_2026/PAPER.md#扩展回踩观察)默认关闭。
 在原任务追加 `--extended-retest notify` 可接收弱市上破后的回踩与确认提醒，改用 `log` 仅记录。

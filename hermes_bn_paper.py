@@ -17,6 +17,7 @@ import extended_retest as X
 from hermes_bn_marketwide import configure_proxy
 from paper_feed import PublicFeed, now_ms
 from paper_runner import MINUTE, due, initial, migrate_calendar, status, tick
+from paper_timing import annotate_output
 from radar_link import link_alerts
 from risk_guide import RiskCap, RiskGuide
 
@@ -85,12 +86,23 @@ def emit(path, state, *, restart=None, recheck=None, extended=None, continuation
     manual = ("watch_b", "lite", "restart", "restart_break", "restart_recheck")+X.KINDS+C.KINDS
     channel = "人工观察" if all(e["kind"] in manual for e in fresh) else "模拟盘"
     lines = [f"BBN Alpha {channel} · {label} 北京时间"]
-    for item in state["outbox"]:
+    # Keep the saved queue untouched if stdout fails before the ledger is committed.
+    output = []
+    for queued in fresh:
+        item = queued.copy()
+        if "timing" in queued:
+            item["timing"] = queued["timing"].copy()
         item["ready_ts"] = ready
         item["ready_delay_ms"] = ready-item["at"]
+        annotate_output(item, ready)
+        output.append(item)
         lines.append(item["text"])
     print("\n\n".join(lines), flush=True)
-    state.setdefault("events", []).extend(state["outbox"])
+    flushed = now_ms()
+    for item in output:
+        if "timing" in item:
+            item["timing"]["flushed_ts"] = flushed
+    state.setdefault("events", []).extend(output)
     state["outbox"] = []
     save(path, state)
     return True
