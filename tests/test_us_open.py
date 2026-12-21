@@ -204,3 +204,70 @@ class Scheduler(unittest.TestCase):
         self.assertEqual(cli.roster(info), list(UNIVERSE[3:]))
         with self.assertRaises(ValueError):
             cli.minutes(self.feed, "NVDAUSDT", DAY, 7)
+
+    def test_log_keeps_entries_unchanged_and_freezes_margin(self):
+        at = self.feed.at
+        self.tick(START-5*MINUTE, risk="log")
+        text = self.tick(at, risk="log", margin=200)
+        self.assertIn("S级 NVDAUSDT", text)
+        self.assertNotIn("ATR", text)
+        self.assertEqual(len(self.feed.calls), 224)
+        for s, rows in self.feed.data.items():
+            rows.append(replace(FLAT, op=102, high=106, low=102, close=105)
+                        if s == "NVDAUSDT" else FLAT)
+        self.feed.at += MINUTE
+        self.assertFalse(self.tick(self.feed.at, risk="log", margin=300))
+        status = json.loads(self.tick(self.feed.at, status=True))
+        w = status["risk"]["NVDAUSDT"]
+        self.assertEqual((w["notional"], w["atr"]["stop"]), (1000, 10))
+        self.assertEqual(len(self.feed.calls), 247)
+
+    def test_notify_once_and_only_fetch_pending_after_entry_window(self):
+        text = self.tick(self.feed.at, risk="notify")
+        self.assertIn("4倍ATR初始线", text)
+        self.assertIn("未下单", text)
+        self.assertFalse(self.tick(self.feed.at, risk="notify"))
+        self.feed.at = START+17*MINUTE+2000
+        for s, level in [("NVDAUSDT", 102), ("TSLAUSDT", 98)]:
+            self.feed.data[s].extend([replace(FLAT, op=level, close=level,
+                                              high=level+.1, low=level-.1)]*11)
+        self.feed.data["NVDAUSDT"][-1] = replace(FLAT, op=102, high=106, low=102, close=105)
+        self.feed.calls.clear()
+        text = self.tick(self.feed.at, risk="notify")
+        self.assertIn("风险跟踪 NVDAUSDT 多｜盈利保护", text)
+        self.assertIn("+10.00U", text)
+        self.assertNotIn("S级", text)
+        self.assertFalse(self.tick(self.feed.at, risk="notify"))
+        self.assertEqual(self.feed.calls, [cli.API+"time"] + [cli.API+"klines"]*2)
+        self.feed.at += MINUTE
+        self.feed.data["NVDAUSDT"].append(FLAT)
+        self.feed.data["TSLAUSDT"].append(replace(FLAT, high=110))
+        text = self.tick(self.feed.at, risk="notify")
+        self.assertEqual(text.count("跟踪结束"), 2)
+        self.feed.calls.clear()
+        self.assertFalse(self.tick(self.feed.at+MINUTE, risk="notify"))
+        self.assertFalse(self.feed.calls)
+
+    def test_warmup_preserves_active_references_and_rolls_after_window(self):
+        self.tick(self.feed.at, risk="log")
+        at = START+17*MINUTE
+        self.tick(at, warmup=True)
+        self.assertIn("NVDAUSDT", json.loads(self.tick(at, status=True))["risk"])
+        self.tick(START+77*MINUTE, warmup=True)
+        self.assertEqual(json.loads(self.tick(at, status=True))["day"], "2026-12-22")
+
+    def test_disabled_default_and_no_tracking_without_entries(self):
+        self.tick(self.feed.at)
+        self.assertNotIn("risk", json.loads(self.tick(self.feed.at, status=True)))
+        self.feed.calls.clear()
+        self.assertFalse(self.tick(START+17*MINUTE, risk="notify"))
+        self.assertFalse(self.feed.calls)
+
+    def test_late_response_does_not_advance_risk(self):
+        self.tick(self.feed.at, risk="notify")
+        for rows in self.feed.data.values():
+            rows.append(FLAT)
+        self.feed.at += MINUTE
+        self.assertFalse(self.tick(self.feed.at, self.feed.at+MINUTE, risk="notify"))
+        status = json.loads(self.tick(self.feed.at, status=True))
+        self.assertEqual(status["risk"]["NVDAUSDT"]["through"], 6)

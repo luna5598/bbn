@@ -27,22 +27,24 @@ hermes cron create '16,46 * * * *' --name bbn-alpha --script bbn-alpha.sh --no-a
 
 ### 美股开盘 S / A 提醒
 
-独立入口 `hermes_bn_us_open.py` 只输出美股开盘第一波的 S、A 级多空信号，由 Hermes 转发。
-不接交易账户，不建模拟仓位，不修改 Alpha、全市场或原有定时器。仅更新代码不会启用该任务。
+独立入口 `hermes_bn_us_open.py` 默认只输出美股开盘第一波的 S、A 级多空信号，由 Hermes 转发。
+可选跟踪风险参考线，不接交易账户或下单，不修改 Alpha、全市场或原有定时器。仅更新代码不会启用该任务。
 
 **范围**　固定采用联合研究中的 20 只美股个股 USDT 永续。芯片组为 AMD、AVGO、INTC、MU、NVDA、QCOM、TSM，
 其余为 AAPL、AMZN、BABA、COIN、CRCL、GOOGL、HOOD、META、MSFT、MSTR、PLTR、SNDK、TSLA。
-QQQUSDT 仅作基准。每轮用 `exchangeInfo` 核对 TRADING、USDT、TRADIFI_PERPETUAL、EQUITY。
+QQQUSDT 仅作基准。每轮入场扫描用 `exchangeInfo` 核对 TRADING、USDT、TRADIFI_PERPETUAL、EQUITY。
 不纳入港股、新上市的其他股票或加密合约。原 `--scope crypto` 筛选 COIN 类加密永续，其中仅部分属于在线 Alpha。
 
-**部署**　以下示例使用实测分支 `feature/entry-timing-replay`，目录为 `~/bbn-paper`，与原部署共用 Linux、Python 3.10+、
+**部署**　以下示例使用风险跟踪分支 `feature/us-open-risk`，目录为 `~/bbn-paper`，与原部署共用 Linux、Python 3.10+、
 系统时区数据和行情代理设置。按实际路径调整。先检查当前分支和同名任务，保留并行运行的 main 目录。
 
 ```bash
 cd ~/bbn-paper
 git branch --show-current
-git pull --ff-only origin feature/entry-timing-replay
-.venv/bin/python -m unittest tests.test_us_open
+git fetch origin
+git switch feature/us-open-risk
+git pull --ff-only origin feature/us-open-risk
+.venv/bin/python -m unittest tests.test_us_open tests.test_us_open_risk
 .venv/bin/python hermes_bn_us_open.py --warmup
 .venv/bin/python hermes_bn_us_open.py --status
 hermes cron list
@@ -62,7 +64,7 @@ hermes cron list
 
 **时间和分级**　按纽约 09:30 开盘，自动切换夏冬令时。使用 [NYSE 2026–2028 休市表](https://www.nyse.com/trade/hours-calendars)，
 提前收市日仍扫描，临时休市需手动维护。超出日历范围停止扫描。开盘前 5 分钟开始自动预热，预热完毕后等到第 6 分钟。
-北京时间夏令时 21:36–21:46、冬令时 22:36–22:46 每分钟检查，最后一分钟仅补确认。窗口外自动任务不请求行情。
+北京时间夏令时 21:36–21:46、冬令时 22:36–22:46 每分钟检查，最后一分钟仅补确认。预热和入场窗口外，只有开启风险跟踪且存在待跟踪信号才请求行情。
 
 1. 开盘首分钟须有成交。以头五分钟有成交的最高、最低价画区间。第 6–15 分钟第一次有成交的收盘越界定方向，
    首破筛选失败后不追第二次。最近五分钟每分钟都有成交且合计至少 5 万 USDT。开盘累计成交额至少为前十个交易日同期中位数的 2 倍。
@@ -76,8 +78,23 @@ hermes cron list
 **排查**　`--status` 离线显示最近交易日，`ticks` 的数字键为相对开盘分钟，`results` 记录各合约判断，
 `errors`、`error` 和 `missing` 记录异常。缺基线、QQQ 或必需同行数据时跳过受影响的信号。仅使用已收盘的连续分钟线，
 采集跨分钟时不补发过期信号。同一系统用户共用 `~/.hermes/state/bbn/us-open/` 的锁和记录，换日归档为日期 JSON。
-同标的每日最多输出一次，同分钟合并且 S 在前。`alerts` 在写标准输出前落盘以防重复，无法证明 Telegram 已送达；
+同标的每日最多输出一次入场信号，同分钟合并且 S 在前。`alerts` 在写标准输出前落盘以防重复，无法证明 Telegram 已送达；
 如中途退出或转发失败，需核对 Hermes 投递日志。手动运行无参数命令也会占用该分钟的提醒。
+
+#### 美股风险跟踪（可选）
+
+沿用已有 `bbn-us-open` 每分钟任务。开盘前修改 `~/.hermes/scripts/bbn-us-open.sh` 原有的执行行即可，
+不要创建第二个任务。示例先保留 S/A 推送并在本地记录风险变化。
+
+```sh
+exec "$HOME/bbn-paper/.venv/bin/python" "$HOME/bbn-paper/hermes_bn_us_open.py" --risk log --margin 250
+```
+
+- `--risk off` 为默认。只发原有入场提醒。改为 `log` 会记录两组参考线，改为 `notify` 还会在入场消息附上初始线，并推送 ATR 线变动和结束提醒。只为启用后新确认的信号创建记录。每条记录沿用创建时的保证金和调整步长。
+- 按确认收盘价、模拟保证金（正整数 U）和固定 5 倍计算。4 × 最近五根已收盘 1 分钟真实波幅的简单均值，除以确认价，距离限制在 2%–6%。真实波幅为最高价与前收的较大值减最低价与前收的较小值。每分钟重算，始终相对原确认价，只收紧。默认 250U 对应名义 1250U，初始参考亏损为 25–75U。可选 `--risk-step 5` 或 `10` 要求亏损侧累计改善达到相应 U 数才移动参考线，默认 0。该参数会改变模拟路径。
+- 两组都按分钟检查。先检查是否触及上一条线，再根据本分钟有利极值达到 +25U、收盘达到 +25U、收盘达到 +100U，分别把保护提高到至少 +5、+10、+50U。若收盘时已经越过新线，记录结束。参考金额不代表实际成交盈亏。没有逐笔监控或回测中的 15 秒生效模拟。
+- `notify` 在入场时标记近 10 分钟仍在 ATR 跟踪中的同板块同向信号，包含同分钟确认。分组为上面的芯片组、AAPL/AMZN/GOOGL/META/MSFT、COIN/CRCL/MSTR，其余各自独立。仅提示集中风险，不拦截信号、不自动调仓。
+- `--status` 的 `risk` 中，`atr` 是滚动参考，`ladder` 是仅记录的分段对照（初始 6%，第 5、15 分钟收盘分别缩至 3%、2%）。各自记录 `stop`（U）、`events` 和结束分钟 `end`，分钟数从开盘起算。每组最多跟踪确认后 60 分钟，最晚北京时间夏令时 22:46、冬令时 23:46。入场窗口结束后仅查询仍有任一组未结束的合约。中断后在窗口内补算，只报最新变化，已结束的 ATR 跟踪只补记一次结束分钟。
 
 ### Alpha 分层模拟盘
 

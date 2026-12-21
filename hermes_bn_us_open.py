@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""One US opening tick for Hermes. Only confirmed S/A alerts go to stdout."""
+"""One US opening tick for Hermes. S/A entries and optional reference-stop notices."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
@@ -10,6 +10,7 @@ import sys
 import time
 from urllib.error import HTTPError, URLError
 
+from bn_phase_engine import us_open_risk as risk_engine
 from bn_phase_engine.us_open import (BENCH, CLOSED, MINUTE, NY, STOCKS, UNIVERSE, Bar,
                                      evaluate, history_days, opening, session)
 from hermes_bn_paper import configure_proxy, read_json, save, try_lock
@@ -83,7 +84,7 @@ def collect(feed, jobs, deadline, errors):
                 yield job, value
 
 
-def render(alerts, cutoff, at):
+def render(alerts, cutoff, at, watches=None, notices=()):
     lines = [f"美股开盘｜{stamp(cutoff)} 北京时间｜输出延迟 {(at-cutoff)/1000:.1f}s｜仅提醒"]
     for a in alerts:
         direction = "多" if a["side"] > 0 else "空"
@@ -94,10 +95,29 @@ def render(alerts, cutoff, at):
             f"确认收 {a['close']:.8g}｜边界 {a['edge']:.8g}｜结构参考 {a['line']:.8g}",
             f"量比 {a['rvol']:.2f}×｜顺向相对 QQQ {a['relative']:+.2f}pp{peer}",
         ])
+        symbol = a["symbol"]
+        if watches and symbol in watches:
+            w = watches[symbol]
+            level = w["initial"]
+            lines.append(f"参考 {w['notional']/5:g}U × 5｜4倍ATR初始线 "
+                         f"{risk_engine.price(w, level):.8g}（{level:.2f}U）")
+            peers = risk_engine.adjacent(symbol, w, watches)
+            if peers:
+                lines.append(f"同板块同向信号（近10分钟）｜{', '.join(peers)}")
+    for symbol, update in notices:
+        w = watches[symbol]
+        direction = "多" if w["side"] > 0 else "空"
+        ending = "｜跟踪结束" if "end" in w["atr"] else ""
+        close = f"｜该分钟收 {update['close']:.8g}" if update["close"] else ""
+        lines.append(f"风险跟踪 {symbol} {direction}｜{update['reason']}{ending}\n"
+                     f"确认收 {w['reference']:.8g}{close}｜参考线 {update['price']:.8g}"
+                     f"（{update['stop']:+.2f}U，{w['notional']/5:g}U × 5）")
+    if watches and (alerts or notices):
+        lines.append("按确认收盘价模拟，未读取持仓，未下单")
     return "\n".join(lines)
 
 
-def scan(feed, state, day, minute, tick, deadline):
+def scan(feed, state, day, minute, tick, deadline, panel, tracked):
     live = minute >= 6
     cutoff = opening(day)+minute*MINUTE
     if live:
@@ -106,13 +126,20 @@ def scan(feed, state, day, minute, tick, deadline):
         if not cutoff <= server < cutoff+MINUTE:
             tick["error"] = "交易所时间与本机分钟不一致"
             return []
+    errors = tick["errors"]
+    if minute > 16:
+        jobs = [(s, day, minute) for s in tracked]
+        for (s, _, _), bars in collect(feed, jobs, deadline, errors):
+            panel[s] = bars
+        return []
+
     symbols = roster(metadata(feed, "exchangeInfo"))
     tick["missing"] = [s for s in UNIVERSE if s not in symbols]
-    errors = tick["errors"]
-    panel = {}
-    if live and BENCH in symbols:
-        jobs = [(s, day, minute) for s in symbols]
-        panel = {s: bars for (s, _, _), bars in collect(feed, jobs, deadline, errors)}
+    if live:
+        targets = symbols if BENCH in symbols else [s for s in tracked if s in symbols]
+        jobs = [(s, day, minute) for s in targets]
+        for (s, _, _), bars in collect(feed, jobs, deadline, errors):
+            panel[s] = bars
 
     days = history_days(day)
     cache = state["history"]
@@ -139,7 +166,25 @@ def scan(feed, state, day, minute, tick, deadline):
     return sorted(alerts, key=lambda a: (a["grade"] != "S", -a["rvol"], a["symbol"]))
 
 
-def run(directory, *, warmup=False, status=False):
+def track(state, panel, alerts, minute, margin, risk_step, tick):
+    watches = state.setdefault("risk", {})
+    notices = []
+    for symbol, watch in watches.items():
+        if risk_engine.active(watch) and symbol in panel:
+            update = risk_engine.advance(watch, panel[symbol])
+            if update:
+                notices.append((symbol, update))
+    for alert in alerts:
+        symbol = alert["symbol"]
+        watch = risk_engine.start(alert, panel[symbol], minute, margin, risk_step)
+        if watch is None:
+            tick["errors"][symbol] = "缺 ATR 分钟成交"
+        else:
+            watches[symbol] = watch
+    return notices
+
+
+def run(directory, *, warmup=False, status=False, risk="off", margin=250, risk_step=0):
     at = now_ms()
     day = datetime.fromtimestamp(at/1000, NY).date()
     path = directory/"us-open.json"
@@ -150,13 +195,9 @@ def run(directory, *, warmup=False, status=False):
         state["now_bjt"] = stamp(at, seconds=True)
         print(json.dumps(state, ensure_ascii=False, indent=2))
         return
-    if warmup:
-        if at >= opening(day)+17*MINUTE:
-            day += timedelta(days=1)
-        while not session(day):
-            day += timedelta(days=1)
     minute = (at-opening(day))//MINUTE
-    if not warmup and (not -5 <= minute <= 16 or not session(day)):
+    last = risk_engine.LAST_MINUTE if risk != "off" else 16
+    if not warmup and (not -5 <= minute <= last or not session(day)):
         return
     directory.mkdir(parents=True, exist_ok=True)
     with try_lock(directory/"us-open.lock") as locked:
@@ -165,6 +206,19 @@ def run(directory, *, warmup=False, status=False):
                 raise RuntimeError("正在扫描，请稍后检查 --status")
             return
         state = read_json(path, {})
+        tracked = []
+        if (warmup or risk != "off") and state.get("day") == str(day):
+            tracked = [s for s, w in state.get("risk", {}).items()
+                       if s in STOCKS and risk_engine.active(w)]
+        if warmup:
+            # Do not archive live references when manually priming the next session.
+            if minute > 16 and (not tracked or minute > risk_engine.LAST_MINUTE):
+                day += timedelta(days=1)
+            while not session(day):
+                day += timedelta(days=1)
+            minute = (at-opening(day))//MINUTE
+        elif minute > 16 and not tracked:
+            return
         if state.get("day") != str(day):
             history = state.pop("history", {})
             if state.get("day"):
@@ -178,7 +232,7 @@ def run(directory, *, warmup=False, status=False):
             return
         tick = dict(at=stamp(at, seconds=True), errors={}, results={})
         ticks[key] = tick
-        alerts = []
+        alerts, notices, panel = [], [], {}
         cutoff = opening(day)+minute*MINUTE
         live = not warmup and minute >= 6
         if at < state.get("retry_after", 0):
@@ -191,7 +245,7 @@ def run(directory, *, warmup=False, status=False):
             try:
                 budget = 90 if warmup and minute < 3 else 20
                 alerts = scan(feed, state, day, -1 if warmup else minute, tick,
-                              time.monotonic()+budget)
+                              time.monotonic()+budget, panel, tracked)
             except DATA_ERRORS as exc:
                 tick["error"] = error_name(exc)
             state["retry_after"] = feed.retry_after
@@ -202,6 +256,10 @@ def run(directory, *, warmup=False, status=False):
             if live and not cutoff <= finished < cutoff+MINUTE:
                 tick["error"] = "已跨分钟，取消输出"
                 alerts = []
+            elif live and risk != "off":
+                updates = track(state, panel, alerts, minute, margin, risk_step, tick)
+                if risk == "notify":
+                    notices = updates
             for alert in alerts:
                 state["alerts"][alert["symbol"]] = dict(alert, confirmed=stamp(cutoff))
         # Persist before stdout so overlapping timers and restarts cannot re-emit.
@@ -209,8 +267,9 @@ def run(directory, *, warmup=False, status=False):
         if warmup:
             print(json.dumps(tick, ensure_ascii=False))
             return 0 if state.get("warm") and not tick.get("error") else 1
-        if alerts:
-            print(render(alerts, cutoff, finished), flush=True)
+        if alerts or notices:
+            watches = state.get("risk") if risk == "notify" else None
+            print(render(alerts, cutoff, finished, watches, notices), flush=True)
 
 
 def main():
@@ -218,7 +277,14 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--status", action="store_true", help="查看最近交易日记录，无网络请求")
     mode.add_argument("--warmup", action="store_true", help="仅准备十日基线，不发送提醒")
+    parser.add_argument("--risk", choices=("off", "log", "notify"), default="off",
+                        help="关闭、仅记录或推送美股风险参考线")
+    parser.add_argument("--margin", type=int, default=250, help="模拟保证金 U（默认 250），固定 5 倍")
+    parser.add_argument("--risk-step", type=int, choices=(0, 5, 10), default=0,
+                        help="亏损侧参考线累计改善多少 U 才调整，默认每次收紧")
     args = parser.parse_args()
+    if args.margin <= 0:
+        parser.error("--margin 必须是正整数")
     try:
         return run(Path.home()/".hermes/state/bbn/us-open", **vars(args))
     except (OSError, ValueError, RuntimeError, KeyError, TypeError) as exc:
