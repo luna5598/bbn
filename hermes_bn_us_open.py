@@ -13,11 +13,16 @@ from urllib.error import HTTPError, URLError
 from bn_phase_engine import us_open_risk as risk_engine
 from bn_phase_engine.us_open import (ADDED, BENCH, CLOSED, MINUTE, NY, STOCKS,
                                      UNIVERSE, Bar, evaluate, history_days, opening,
-                                     session)
+                                     opening_break, session)
 from hermes_bn_paper import configure_proxy, read_json, save, try_lock
 from beijing import stamp
 from fetch_market import API, parse_bars
-from paper_feed import DATA_ERRORS, PublicFeed, now_ms, retryable
+from paper_feed import DATA_ERRORS, PublicFeed, bounded_call, now_ms, retryable
+
+LIVE_WORKERS = 20
+LIVE_BUDGET = 8.0
+LIVE_TIMEOUT = 2.0
+BACKFILL_BUDGET = 2.0
 
 
 def roster(info):
@@ -28,11 +33,24 @@ def roster(info):
     return [s for s in UNIVERSE if s in allowed]
 
 
-def minutes(feed, symbol, day, count):
+def request(feed, endpoint, deadline, live, **params):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0 or feed.abort.is_set():
+        raise TimeoutError("Request paused or deadline reached")
+    timeout = min(LIVE_TIMEOUT if live else 4, remaining)
+
+    def load():
+        return feed.get(API+endpoint, timeout=timeout, **params)
+
+    # A socket timeout alone cannot bound DNS or a slow stream of bytes.
+    return bounded_call(timeout, load) if live else load()
+
+
+def minutes(feed, symbol, day, count, *, deadline=float("inf"), live=False):
     start = opening(day)
     end = start+count*MINUTE
-    rows = feed.get(API+"klines", timeout=4, symbol=symbol, interval="1m",
-                    startTime=start, endTime=end-1, limit=count)
+    rows = request(feed, "klines", deadline, live, symbol=symbol, interval="1m",
+                   startTime=start, endTime=end-1, limit=count)
     # The shared parser validates prices, time alignment and quote amounts but
     # discards trade counts. Keep the original counts for the liquidity checks.
     clean = parse_bars(rows, MINUTE, end, minimum=count)
@@ -55,29 +73,30 @@ def error_name(exc):
     return type(exc).__name__
 
 
-def metadata(feed, endpoint):
+def metadata(feed, endpoint, deadline, live):
     try:
-        return feed.get(API+endpoint, timeout=4)
+        return request(feed, endpoint, deadline, live)
     except DATA_ERRORS as exc:
-        if not retryable(exc) or feed.abort.is_set():
+        if not retryable(exc) or feed.abort.is_set() or deadline-time.monotonic() <= .3:
             raise
         time.sleep(.3)
-        return feed.get(API+endpoint, timeout=4)
+        return request(feed, endpoint, deadline, live)
 
 
-def collect(feed, jobs, deadline, errors):
+def collect(feed, jobs, deadline, errors, *, live):
     def fetch(job):
         for attempt in range(2):
             if time.monotonic() >= deadline or feed.abort.is_set():
                 return "请求暂停或超时"
             try:
-                return minutes(feed, *job)
+                return minutes(feed, *job, deadline=deadline, live=live)
             except DATA_ERRORS as exc:
-                if attempt or not (retryable(exc) or isinstance(exc, ValueError)):
+                if (attempt or feed.abort.is_set() or deadline-time.monotonic() <= .3
+                        or not (retryable(exc) or isinstance(exc, ValueError))):
                     return error_name(exc)
                 time.sleep(.3)
 
-    with ThreadPoolExecutor(max_workers=8) as pool:
+    with ThreadPoolExecutor(max_workers=LIVE_WORKERS if live else 8) as pool:
         for job, value in zip(jobs, pool.map(fetch, jobs)):
             if isinstance(value, str):
                 errors[f"{job[0]} {job[1]}"] = value
@@ -125,37 +144,61 @@ def scan(feed, state, day, minute, tick, deadline, panel, tracked):
     cutoff = opening(day)+minute*MINUTE
     if live:
         # An endTime alone does not make an in-progress candle final.
-        server = int(metadata(feed, "time")["serverTime"])
+        server = int(metadata(feed, "time", deadline, live)["serverTime"])
         if not cutoff <= server < cutoff+MINUTE:
             tick["error"] = "交易所时间与本机分钟不一致"
             return []
     errors = tick["errors"]
-    if minute > 16:
-        jobs = [(s, day, minute) for s in tracked]
-        for (s, _, _), bars in collect(feed, jobs, deadline, errors):
-            panel[s] = bars
-        return []
-
-    symbols = roster(metadata(feed, "exchangeInfo"))
-    tick["missing"] = [s for s in UNIVERSE if s not in symbols]
+    symbols = []
+    if minute <= 16:
+        try:
+            symbols = roster(metadata(feed, "exchangeInfo", deadline, live))
+        except DATA_ERRORS as exc:
+            if not live or not tracked:
+                raise
+            # A roster outage must not stop monitoring earlier confirmations.
+            tick["error"] = "合约列表异常 " + error_name(exc)
+        tick["missing"] = [s for s in UNIVERSE if s not in symbols]
     if live:
-        targets = symbols if BENCH in symbols else [s for s in tracked if s in symbols]
+        # Do not leave the common benchmark or active watches in the last batch.
+        targets = tracked
+        if BENCH in symbols:
+            targets = dict.fromkeys([BENCH, *(s for s in tracked if s in symbols), *symbols])
         jobs = [(s, day, minute) for s in targets]
-        for (s, _, _), bars in collect(feed, jobs, deadline, errors):
+        tick["live_requested"] = len(jobs)
+        for (s, _, _), bars in collect(feed, jobs, deadline, errors, live=True):
             panel[s] = bars
+        tick["live_ok"] = len(panel)
+        if minute > 16:
+            return []
+        if BENCH not in panel:
+            tick.setdefault("error", "缺 QQQ 行情")
+            return []
 
     days = history_days(day)
     cache = state["history"]
     cache = {str(d): cache.get(str(d), {}) for d in days}
     state["history"] = cache
-    jobs = [(s, d, 15) for s in symbols if s != BENCH for d in days if s not in cache[str(d)]]
-    for (s, d, _), bars in collect(feed, jobs, deadline, errors):
+    # Full history belongs in pre-open warmup. A cold/partial cache should
+    # delay this minute only for symbols with a fresh, liquid first break.
+    jobs = []
+    for s in symbols:
+        if s == BENCH:
+            continue
+        missing = [d for d in days if s not in cache[str(d)]]
+        if not missing:
+            continue
+        if live and (s in state["alerts"] or opening_break(s, panel, minute)[0] is None):
+            continue
+        jobs.extend((s, d, 15) for d in missing)
+    tick["history_requested"] = len(jobs)
+    if live:
+        deadline = min(deadline, time.monotonic()+BACKFILL_BUDGET)
+    for (s, d, _), bars in collect(feed, jobs, deadline, errors, live=live):
         cache[str(d)][s] = list(accumulate(b.quote for b in bars))
     history = {s: [cache[str(d)][s] for d in days if s in cache[str(d)]] for s in STOCKS}
     tick["ready"] = sum(len(rows) == 10 for rows in history.values())
-    if not live or BENCH not in panel:
-        if live:
-            tick["error"] = "缺 QQQ 行情"
+    if not live:
         return []
 
     alerts = []
@@ -235,6 +278,7 @@ def run(directory, *, warmup=False, status=False, risk="off", margin=250, risk_s
         ready = state.get("warm") and state.get("warm_count") == len(STOCKS)
         if not warmup and (key in ticks or (minute < 6 and ready)):
             return
+        started = time.monotonic()
         tick = dict(at=stamp(at, seconds=True), errors={}, results={})
         ticks[key] = tick
         alerts, notices, panel = [], [], {}
@@ -248,9 +292,17 @@ def run(directory, *, warmup=False, status=False, risk="off", margin=250, risk_s
             if live and at-cutoff < 1500:
                 time.sleep((1500-(at-cutoff))/1000)
             try:
-                budget = 90 if warmup and minute < 3 else 20
+                if live:
+                    # Leave room for state persistence before the minute expires.
+                    remaining = (cutoff+MINUTE-at)/1000 - .5
+                    deadline = min(time.monotonic()+LIVE_BUDGET, started+remaining)
+                else:
+                    deadline = time.monotonic()+(90 if warmup and minute < 3 else 20)
+                    if minute == 5:
+                        # A late warmup shares the same lock as the first live tick.
+                        deadline = min(deadline, started+(cutoff+MINUTE-at)/1000-1)
                 alerts = scan(feed, state, day, -1 if warmup else minute, tick,
-                              time.monotonic()+budget, panel, tracked)
+                              deadline, panel, tracked)
             except DATA_ERRORS as exc:
                 tick["error"] = error_name(exc)
             state["retry_after"] = feed.retry_after
@@ -258,6 +310,10 @@ def run(directory, *, warmup=False, status=False, risk="off", margin=250, risk_s
                 state["warm_count"] = tick.get("ready", 0)
                 state["warm"] = tick.get("ready") == len(STOCKS) and not tick.get("missing")
             finished = now_ms()
+            tick["scan_ms"] = round((time.monotonic()-started)*1000)
+            if live:
+                tick["start_delay_ms"] = at-cutoff
+                tick["delay_ms"] = finished-cutoff
             tick["finished"] = stamp(finished, seconds=True)
             if live and not cutoff <= finished < cutoff+MINUTE:
                 tick["error"] = "已跨分钟，取消输出"

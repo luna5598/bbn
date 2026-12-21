@@ -84,8 +84,8 @@ def focus_peer(symbol, panel, listed, minute, side):
     return side*median(values)
 
 
-def evaluate(symbol, panel, history, minute, *, listed=UNIVERSE):
-    """Return only a confirmation due now. History is 10 cumulative quote curves."""
+def opening_break(symbol, panel, minute):
+    """Screen closed bars before requesting a missing ten-day baseline."""
     bars = panel.get(symbol)
     if symbol not in STOCKS or not 6 <= minute <= 16:
         return None, "范围外"
@@ -106,6 +106,17 @@ def evaluate(symbol, panel, history, minute, *, listed=UNIVERSE):
     recent = bars[t-5:t]
     if not all(b.trades for b in recent) or sum(b.quote for b in recent) < 50_000:
         return None, "近五分钟成交不足"
+    return (t, high, low, active, recent), None
+
+
+def evaluate(symbol, panel, history, minute, *, listed=UNIVERSE):
+    """Return only a confirmation due now. History is 10 cumulative quote curves."""
+    candidate, reason = opening_break(symbol, panel, minute)
+    if candidate is None:
+        return None, reason
+    t, high, low, active, recent = candidate
+    bars = panel[symbol]
+    j = t-1
     if len(history) != 10 or any(len(row) < t for row in history):
         return None, "缺十日基线"
     base = median(row[j] for row in history)

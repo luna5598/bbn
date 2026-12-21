@@ -358,3 +358,87 @@ class Scheduler(unittest.TestCase):
         state = json.loads(self.tick(self.feed.at, status=True))
         self.assertEqual(set(state["risk"]), {"LITEUSDT", "AAOIUSDT", "NVDAUSDT", "TSLAUSDT"})
         self.assertFalse(self.tick(self.feed.at, risk="notify"))
+
+    def test_cold_tick_backfills_only_live_candidates_and_reports_delay(self):
+        at = self.feed.at
+        text = self.tick(at, finished=at+1234)
+        self.assertIn("S级 NVDAUSDT", text)
+        self.assertIn("A级 TSLAUSDT", text)
+        tick = json.loads(self.tick(at, status=True))["ticks"]["6"]
+        self.assertEqual((tick["live_requested"], tick["live_ok"]), (37, 37))
+        self.assertEqual((tick["history_requested"], tick["ready"]), (20, 2))
+        self.assertEqual((tick["start_delay_ms"], tick["delay_ms"]), (2000, 3234))
+        self.assertGreaterEqual(tick["scan_ms"], 0)
+
+    def test_missing_history_does_not_weaken_grade_or_delay_unrelated_entries(self):
+        self.tick(START-5*MINUTE)
+        path = self.path/"us-open.json"
+        state = json.loads(path.read_text())
+        for rows in state["history"].values():
+            for s in ADDED:
+                del rows[s]
+        path.write_text(json.dumps(state))
+        self.feed.data["LITEUSDT"] = sample("LITEUSDT")["LITEUSDT"]
+        with patch.object(cli, "BACKFILL_BUDGET", 0):
+            text = self.tick(self.feed.at)
+        self.assertIn("S级 NVDAUSDT", text)
+        self.assertNotIn("LITEUSDT", text)
+        tick = json.loads(self.tick(self.feed.at, status=True))["ticks"]["6"]
+        self.assertEqual(tick["history_requested"], 10)
+        self.assertEqual(tick["results"]["LITEUSDT"], "缺十日基线")
+        self.assertEqual(len(tick["errors"]), 10)
+
+    def test_hung_symbol_cannot_block_other_alerts_or_advance_stale_data(self):
+        self.tick(START-5*MINUTE)
+        original = self.feed.get
+        release = Event()
+
+        def slow(url, **params):
+            if params.get("symbol") == "SKHYUSDT":
+                if not release.wait(3):
+                    raise AssertionError("blocked on a stalled request")
+            return original(url, **params)
+
+        try:
+            with patch.object(self.feed, "get", side_effect=slow), \
+                    patch.object(cli, "LIVE_TIMEOUT", .15), patch.object(cli, "LIVE_BUDGET", .45):
+                text = self.tick(self.feed.at)
+            self.assertIn("S级 NVDAUSDT", text)
+            tick = json.loads(self.tick(self.feed.at, status=True))["ticks"]["6"]
+            self.assertEqual(tick["live_ok"], 36)
+            self.assertEqual(tick["errors"]["SKHYUSDT 2026-12-21"], "TimeoutError")
+        finally:
+            release.set()
+
+    def test_roster_outage_keeps_risk_monitoring_but_blocks_entries(self):
+        self.tick(self.feed.at, risk="notify")
+        self.feed.at += MINUTE
+        for rows in self.feed.data.values():
+            rows.append(FLAT)
+        self.feed.data["NVDAUSDT"][-1] = replace(FLAT, op=102, high=106, low=102, close=105)
+        original = self.feed.get
+
+        def outage(url, **params):
+            if url == cli.API+"exchangeInfo":
+                raise KeyError("unavailable")
+            return original(url, **params)
+
+        with patch.object(self.feed, "get", side_effect=outage):
+            text = self.tick(self.feed.at, risk="notify")
+        self.assertIn("风险跟踪 NVDAUSDT 多", text)
+        self.assertNotIn("S级", text)
+        tick = json.loads(self.tick(self.feed.at, status=True))["ticks"]["7"]
+        self.assertIn("合约列表异常", tick["error"])
+        self.assertEqual(tick["live_ok"], 2)
+
+    def test_no_requests_after_live_deadline(self):
+        at = START+7*MINUTE-100
+        self.assertFalse(self.tick(at))
+        self.assertFalse(self.feed.calls)
+        tick = json.loads(self.tick(at, status=True))["ticks"]["6"]
+        self.assertEqual(tick["error"], "TimeoutError")
+
+    def test_late_prewarm_yields_to_first_confirmation(self):
+        self.assertFalse(self.tick(START+6*MINUTE-500))
+        self.assertFalse(self.feed.calls)
+        self.assertIn("S级 NVDAUSDT", self.tick(self.feed.at))
