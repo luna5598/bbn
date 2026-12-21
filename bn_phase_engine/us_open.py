@@ -6,12 +6,22 @@ from zoneinfo import ZoneInfo
 
 NY = ZoneInfo("America/New_York")
 MINUTE = 60_000
-STOCKS = tuple(s+"USDT" for s in (
+ORIGINAL = tuple(s+"USDT" for s in (
     "AAPL AMD AMZN AVGO BABA COIN CRCL GOOGL HOOD INTC META MSFT MSTR MU "
     "NVDA PLTR QCOM SNDK TSLA TSM").split())
 CHIPS = frozenset(s+"USDT" for s in "AMD AVGO INTC MU NVDA QCOM TSM".split())
+# The focus study kept the old seven-stock peer calculation unchanged.
+# Only new semiconductors use the full fifteen-stock group for grading.
+FOCUS = {
+    "AI算力": tuple(s+"USDT" for s in "CRWV NBIS IREN APLD".split()),
+    "光通信": tuple(s+"USDT" for s in "LITE COHR AAOI CIEN".split()),
+    "半导体": tuple(s+"USDT" for s in "MRVL ARM CBRS ALAB CRDO TXN STM SKHY".split()),
+}
+ADDED = {s: sector for sector, symbols in FOCUS.items() for s in symbols}
+STOCKS = (*ORIGINAL, *ADDED)
 BENCH = "QQQUSDT"
-UNIVERSE = (*STOCKS, BENCH)
+# Keep all original requests, including the benchmark, ahead of the expansion.
+UNIVERSE = (*ORIGINAL, BENCH, *ADDED)
 
 # https://www.nyse.com/trade/hours-calendars — early closes have normal opens.
 CLOSED = {
@@ -61,7 +71,20 @@ def change(rows, t):
     return None
 
 
-def evaluate(symbol, panel, history, minute):
+def focus_peer(symbol, panel, listed, minute, side):
+    sector = ADDED[symbol]
+    group = set(FOCUS[sector])
+    if sector == "半导体":
+        group.update(CHIPS)
+    # Failed requests still count in the denominator. Exclude the signal itself.
+    peers = group.intersection(listed) - {symbol}
+    values = [v for s in peers if (v := change(panel.get(s), minute)) is not None]
+    if len(values) < 2 or 2*len(values) < len(peers):
+        return None
+    return side*median(values)
+
+
+def evaluate(symbol, panel, history, minute, *, listed=UNIVERSE):
     """Return only a confirmation due now. History is 10 cumulative quote curves."""
     bars = panel.get(symbol)
     if symbol not in STOCKS or not 6 <= minute <= 16:
@@ -104,6 +127,10 @@ def evaluate(symbol, panel, history, minute):
         if None in peers:
             return None, "缺芯片同行成交"
         peer = side*median(peers)
+    elif symbol in ADDED:
+        if relative < 1:
+            return None, "新增合约相对强度不足"
+        peer = focus_peer(symbol, panel, listed, t, side)
     score = int(relative >= 1) + int(peer is not None and peer > 0)
     if not score:
         return None, "强度和共振均未通过"

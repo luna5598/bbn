@@ -1,9 +1,10 @@
 """Closed-minute US signal references. No account state or order execution."""
-from .us_open import CHIPS
+from .us_open import ADDED, CHIPS
 
 HORIZON = 60
 LAST_MINUTE = 16 + HORIZON
 SECTORS = {s: "半导体" for s in CHIPS}
+SECTORS.update(ADDED)
 SECTORS.update({s + "USDT": "大型科技与AI平台" for s in "AAPL AMZN GOOGL META MSFT".split()})
 SECTORS.update({s + "USDT": "数字资产相关" for s in "COIN CRCL MSTR".split()})
 

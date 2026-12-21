@@ -11,8 +11,9 @@ import time
 from urllib.error import HTTPError, URLError
 
 from bn_phase_engine import us_open_risk as risk_engine
-from bn_phase_engine.us_open import (BENCH, CLOSED, MINUTE, NY, STOCKS, UNIVERSE, Bar,
-                                     evaluate, history_days, opening, session)
+from bn_phase_engine.us_open import (ADDED, BENCH, CLOSED, MINUTE, NY, STOCKS,
+                                     UNIVERSE, Bar, evaluate, history_days, opening,
+                                     session)
 from hermes_bn_paper import configure_proxy, read_json, save, try_lock
 from beijing import stamp
 from fetch_market import API, parse_bars
@@ -89,6 +90,8 @@ def render(alerts, cutoff, at, watches=None, notices=()):
     for a in alerts:
         direction = "多" if a["side"] > 0 else "空"
         peer = "" if a["peer"] is None else f"｜同行 {a['peer']:+.2f}%"
+        if a["symbol"] in ADDED:
+            peer = f"｜{ADDED[a['symbol']]}" + (peer or "｜同行数据不足")
         flow = "补确认 +1m" if a["wait"] else "即时确认"
         lines.extend([
             f"{a['grade']}级 {a['symbol']} {direction}｜第{a['minute']}分钟首破｜订单流{flow}",
@@ -159,7 +162,7 @@ def scan(feed, state, day, minute, tick, deadline, panel, tracked):
     for s in STOCKS:
         if s in state["alerts"]:
             continue
-        alert, reason = evaluate(s, panel, history[s], minute)
+        alert, reason = evaluate(s, panel, history[s], minute, listed=symbols)
         tick["results"][s] = reason
         if alert:
             alerts.append(alert)
@@ -228,7 +231,9 @@ def run(directory, *, warmup=False, status=False, risk="off", margin=250, risk_s
                          retry_after=state.get("retry_after", 0))
         key = "warmup" if warmup else str(minute)
         ticks = state["ticks"]
-        if not warmup and (key in ticks or (minute < 6 and state.get("warm"))):
+        # A same-day upgrade may have a warm flag for only the original 20.
+        ready = state.get("warm") and state.get("warm_count") == len(STOCKS)
+        if not warmup and (key in ticks or (minute < 6 and ready)):
             return
         tick = dict(at=stamp(at, seconds=True), errors={}, results={})
         ticks[key] = tick
@@ -250,6 +255,7 @@ def run(directory, *, warmup=False, status=False, risk="off", margin=250, risk_s
                 tick["error"] = error_name(exc)
             state["retry_after"] = feed.retry_after
             if "ready" in tick or not live:
+                state["warm_count"] = tick.get("ready", 0)
                 state["warm"] = tick.get("ready") == len(STOCKS) and not tick.get("missing")
             finished = now_ms()
             tick["finished"] = stamp(finished, seconds=True)

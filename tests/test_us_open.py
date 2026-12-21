@@ -11,8 +11,9 @@ import unittest
 from unittest.mock import patch
 
 import hermes_bn_us_open as cli
-from bn_phase_engine.us_open import (BENCH, CHIPS, MINUTE, STOCKS, UNIVERSE, Bar,
-                                     evaluate, history_days, opening, session)
+from bn_phase_engine.us_open import (ADDED, BENCH, CHIPS, FOCUS, MINUTE, ORIGINAL,
+                                     STOCKS, UNIVERSE, Bar, evaluate, history_days,
+                                     opening, session)
 
 DAY = date(2026, 12, 21)
 START = opening(DAY)
@@ -70,6 +71,62 @@ class Strategy(unittest.TestCase):
         p = sample(s)
         del p[BENCH]
         self.assertIsNone(evaluate(s, p, BASE, 6)[0])
+
+    def test_focus_roster_and_relative_strength_required_on_both_sides(self):
+        self.assertEqual((len(ORIGINAL), len(ADDED), len(set(UNIVERSE))), (20, 16, 37))
+        self.assertEqual(set(ADDED), {s+"USDT" for s in (
+            "CRWV NBIS IREN APLD LITE COHR AAOI CIEN MRVL ARM CBRS ALAB CRDO TXN STM SKHY"
+        ).split()})
+        for s, sector in ADDED.items():
+            for side in (-1, 1):
+                panel = sample(s, side)
+                for peer in FOCUS[sector]:
+                    if peer != s:
+                        panel[peer][-1] = replace(FLAT, close=100+side*.5)
+                alert, _ = evaluate(s, panel, BASE, 6)
+                self.assertEqual((alert["grade"], alert["side"]), ("S", side))
+                panel[BENCH][-1] = replace(FLAT, close=100+side*1.5, high=102, low=98)
+                self.assertIsNone(evaluate(s, panel, BASE, 6)[0])
+
+    def test_expansion_does_not_regrade_original_chips(self):
+        panel = sample()
+        for s in FOCUS["半导体"]:
+            panel[s][-1] = replace(FLAT, close=99)
+        self.assertEqual(evaluate("NVDAUSDT", panel, BASE, 6)[0]["grade"], "S")
+        panel = sample("ARMUSDT")
+        for s in FOCUS["半导体"]:
+            if s != "ARMUSDT":
+                panel[s][-1] = replace(FLAT, close=99)
+        self.assertEqual(evaluate("ARMUSDT", panel, BASE, 6)[0]["grade"], "A")
+
+    def test_focus_coverage_counts_failed_requests_and_excludes_self(self):
+        s = "ARMUSDT"
+        panel = sample(s)
+        for k in FOCUS["半导体"]:
+            if k != s:
+                del panel[k]
+        self.assertEqual(evaluate(s, panel, BASE, 6)[0]["grade"], "S")  # 7/14
+        del panel["AMDUSDT"]
+        alert, _ = evaluate(s, panel, BASE, 6)
+        self.assertEqual((alert["grade"], alert["peer"]), ("A", None))
+        self.assertEqual(evaluate(s, panel, BASE, 6, listed=panel)[0]["grade"], "S")
+        panel = sample("LITEUSDT")
+        panel["COHRUSDT"][-1] = replace(FLAT, close=101)
+        del panel["AAOIUSDT"], panel["CIENUSDT"]
+        alert, _ = evaluate("LITEUSDT", panel, BASE, 6, listed=panel)
+        self.assertEqual((alert["grade"], alert["peer"]), ("A", None))
+
+    def test_focus_delayed_confirmation_preserves_original_grade(self):
+        s = "CRWVUSDT"
+        panel = sample(s, wait=True)
+        for k in ("NBISUSDT", "IRENUSDT"):
+            panel[k][-1] = replace(FLAT, close=101)
+        self.assertEqual(evaluate(s, panel, BASE, 6)[1], "等待下一分钟")
+        for rows in panel.values():
+            rows.append(replace(FLAT, close=99))
+        panel[s][-1] = replace(panel[s][-2], buy=6000)
+        alert, _ = evaluate(s, panel, BASE, 7)
+        self.assertEqual((alert["grade"], alert["minute"], alert["wait"]), ("S", 6, True))
 
     def test_wait_once_and_freeze_grade_at_break(self):
         s = "MUUSDT"
@@ -145,7 +202,7 @@ class Scheduler(unittest.TestCase):
 
     def test_warm_cache_dedup_restart_and_status(self):
         self.assertFalse(self.tick(START-5*MINUTE))
-        self.assertEqual(len(self.feed.calls), 201)
+        self.assertEqual(len(self.feed.calls), 361)
         self.assertFalse(self.tick(START))
         text = self.tick(self.feed.at)
         self.assertIn("22:36", text)
@@ -153,14 +210,14 @@ class Scheduler(unittest.TestCase):
         self.assertNotIn(BENCH, text)
         self.assertFalse(self.tick(self.feed.at))
         status = json.loads(self.tick(self.feed.at, status=True))
-        self.assertEqual(len(self.feed.calls), 224)
+        self.assertEqual(len(self.feed.calls), 400)
         self.assertEqual(set(status["alerts"]), {"NVDAUSDT", "TSLAUSDT"})
         self.assertNotIn("history", status)
         for rows in self.feed.data.values():
             rows.extend([FLAT]*9)
         self.assertFalse(self.tick(opening(date(2026, 12, 22))-5*MINUTE))
         self.assertTrue((self.path/"2026-12-21.json").exists())
-        self.assertEqual(len(self.feed.calls), 245)  # only one new session
+        self.assertEqual(len(self.feed.calls), 437)  # only one new session
 
     def test_off_hours_lock_and_closed_candle_guard(self):
         self.assertFalse(self.tick(START-6*MINUTE))
@@ -179,7 +236,7 @@ class Scheduler(unittest.TestCase):
 
     def test_warmup_is_silent_about_signals_and_never_consumes_live_tick(self):
         summary = json.loads(self.tick(self.feed.at, warmup=True))
-        self.assertEqual(summary["ready"], 20)
+        self.assertEqual(summary["ready"], 36)
         self.assertEqual(summary["results"], {})
         self.assertIn("S级 NVDAUSDT", self.tick(self.feed.at))
 
@@ -211,7 +268,7 @@ class Scheduler(unittest.TestCase):
         text = self.tick(at, risk="log", margin=200)
         self.assertIn("S级 NVDAUSDT", text)
         self.assertNotIn("ATR", text)
-        self.assertEqual(len(self.feed.calls), 224)
+        self.assertEqual(len(self.feed.calls), 400)
         for s, rows in self.feed.data.items():
             rows.append(replace(FLAT, op=102, high=106, low=102, close=105)
                         if s == "NVDAUSDT" else FLAT)
@@ -220,7 +277,7 @@ class Scheduler(unittest.TestCase):
         status = json.loads(self.tick(self.feed.at, status=True))
         w = status["risk"]["NVDAUSDT"]
         self.assertEqual((w["notional"], w["atr"]["stop"]), (1000, 10))
-        self.assertEqual(len(self.feed.calls), 247)
+        self.assertEqual(len(self.feed.calls), 439)
 
     def test_notify_once_and_only_fetch_pending_after_entry_window(self):
         text = self.tick(self.feed.at, risk="notify")
@@ -271,3 +328,33 @@ class Scheduler(unittest.TestCase):
         self.assertFalse(self.tick(self.feed.at, self.feed.at+MINUTE, risk="notify"))
         status = json.loads(self.tick(self.feed.at, status=True))
         self.assertEqual(status["risk"]["NVDAUSDT"]["through"], 6)
+
+    def test_upgrade_reuses_old_warm_cache_and_loads_only_new_symbols(self):
+        self.tick(START-5*MINUTE)
+        path = self.path/"us-open.json"
+        state = json.loads(path.read_text())
+        self.assertTrue(state["warm"])
+        del state["warm_count"]
+        for day in state["history"].values():
+            for s in ADDED:
+                del day[s]
+        path.write_text(json.dumps(state))
+        self.feed.calls.clear()
+        self.tick(START-4*MINUTE)
+        self.assertEqual(len(self.feed.calls), 161)
+        status = json.loads(self.tick(START-4*MINUTE, status=True))
+        self.assertEqual(status["ticks"]["-4"]["ready"], 36)
+        self.assertEqual(status["ticks"]["-4"]["missing"], [])
+
+    def test_new_sector_alerts_and_tracking_share_the_same_tick(self):
+        for s in ("LITEUSDT", "AAOIUSDT"):
+            self.feed.data[s] = sample(s)[s]
+        self.feed.data["CIENUSDT"][-1] = replace(FLAT, close=100.5)
+        text = self.tick(self.feed.at, risk="notify")
+        self.assertIn("S级 LITEUSDT 多", text)
+        self.assertIn("光通信", text)
+        self.assertIn("同板块同向信号（近10分钟）｜AAOIUSDT", text)
+        self.assertIn("S级 NVDAUSDT 多", text)
+        state = json.loads(self.tick(self.feed.at, status=True))
+        self.assertEqual(set(state["risk"]), {"LITEUSDT", "AAOIUSDT", "NVDAUSDT", "TSLAUSDT"})
+        self.assertFalse(self.tick(self.feed.at, risk="notify"))
