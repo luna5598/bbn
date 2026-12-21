@@ -25,6 +25,60 @@ hermes cron create '16,46 * * * *' --name bbn-alpha --script bbn-alpha.sh --no-a
 
 全市场提醒使用 `python3 ~/bbn/hermes_bn_marketwide.py --scope crypto`，结果按扫描范围分目录保存。
 
+### 美股开盘 S / A 提醒
+
+独立入口 `hermes_bn_us_open.py` 只输出美股开盘第一波的 S、A 级多空信号，由 Hermes 转发。
+不接交易账户，不建模拟仓位，不修改 Alpha、全市场或原有定时器。仅更新代码不会启用该任务。
+
+**范围**　固定采用联合研究中的 20 只美股个股 USDT 永续。芯片组为 AMD、AVGO、INTC、MU、NVDA、QCOM、TSM，
+其余为 AAPL、AMZN、BABA、COIN、CRCL、GOOGL、HOOD、META、MSFT、MSTR、PLTR、SNDK、TSLA。
+QQQUSDT 仅作基准。每轮用 `exchangeInfo` 核对 TRADING、USDT、TRADIFI_PERPETUAL、EQUITY。
+不纳入港股、新上市的其他股票或加密合约。原 `--scope crypto` 筛选 COIN 类加密永续，其中仅部分属于在线 Alpha。
+
+**部署**　以下示例使用实测分支 `feature/entry-timing-replay`，目录为 `~/bbn-paper`，与原部署共用 Linux、Python 3.10+、
+系统时区数据和行情代理设置。按实际路径调整。先检查当前分支和同名任务，保留并行运行的 main 目录。
+
+```bash
+cd ~/bbn-paper
+git branch --show-current
+git pull --ff-only origin feature/entry-timing-replay
+.venv/bin/python -m unittest tests.test_us_open
+.venv/bin/python hermes_bn_us_open.py --warmup
+.venv/bin/python hermes_bn_us_open.py --status
+hermes cron list
+```
+
+手动预热只准备本次或下次开盘的基线。完整时返回 `"ready": 20`、`"missing": []` 和 `"errors": {}`。
+首次需拉取 200 段历史分钟线，缓存后按交易日增量更新。若有超时可再运行一次，已完成的部分会保留。
+仅在没有同名任务时执行一次下列命令，脚本不要加 `--status` 或 `--warmup`。
+
+```bash
+mkdir -p ~/.hermes/scripts
+printf '%s\n' '#!/bin/sh' 'exec "$HOME/bbn-paper/.venv/bin/python" "$HOME/bbn-paper/hermes_bn_us_open.py"' > ~/.hermes/scripts/bbn-us-open.sh
+chmod +x ~/.hermes/scripts/bbn-us-open.sh
+hermes cron create '* * * * *' --name bbn-us-open --script bbn-us-open.sh --no-agent --deliver telegram
+hermes cron list
+```
+
+**时间和分级**　按纽约 09:30 开盘，自动切换夏冬令时。使用 [NYSE 2026–2028 休市表](https://www.nyse.com/trade/hours-calendars)，
+提前收市日仍扫描，临时休市需手动维护。超出日历范围停止扫描。开盘前 5 分钟开始自动预热，预热完毕后等到第 6 分钟。
+北京时间夏令时 21:36–21:46、冬令时 22:36–22:46 每分钟检查，最后一分钟仅补确认。窗口外自动任务不请求行情。
+
+1. 开盘首分钟须有成交。以头五分钟有成交的最高、最低价画区间。第 6–15 分钟第一次有成交的收盘越界定方向，
+   首破筛选失败后不追第二次。最近五分钟每分钟都有成交且合计至少 5 万 USDT。开盘累计成交额至少为前十个交易日同期中位数的 2 倍。
+2. 相对强度为个股与 QQQ 永续自开盘以来的涨跌幅之差，做多至少领先 1 个百分点，做空至少落后 1 个百分点。
+   芯片共振要求其他六只同期涨跌幅的中位数与方向一致。两项都通过为 S，仅一项通过为 A。非芯片股只能以相对强度进入 A。
+3. 用[币安合约分钟线](https://github.com/binance/binance-public-data)的主动买入额 × 2 减总成交额估计净主动成交额。
+   开盘以来及最后一次形成区间边界的分钟收盘后，两段累计值都同向则直接确认。否则只等下一分钟，
+   要求当分钟净主动成交同向、收盘仍守住边界，且期间未触及结构参考线（首破时最近五分钟极值外 0.1%）。
+   强度和共振固定在首破时。提醒中的相对强度和同行涨跌幅已经按方向调整，正数为有利，价格为确认收盘价。
+
+**排查**　`--status` 离线显示最近交易日，`ticks` 的数字键为相对开盘分钟，`results` 记录各合约判断，
+`errors`、`error` 和 `missing` 记录异常。缺基线、QQQ 或必需同行数据时跳过受影响的信号。仅使用已收盘的连续分钟线，
+采集跨分钟时不补发过期信号。同一系统用户共用 `~/.hermes/state/bbn/us-open/` 的锁和记录，换日归档为日期 JSON。
+同标的每日最多输出一次，同分钟合并且 S 在前。`alerts` 在写标准输出前落盘以防重复，无法证明 Telegram 已送达；
+如中途退出或转发失败，需核对 Hermes 投递日志。手动运行无参数命令也会占用该分钟的提醒。
+
 ### Alpha 分层模拟盘
 
 独立入口 `python3 hermes_bn_paper.py --no-prealerts` 每次只执行一轮。每分钟调度时，正常每 15 分钟更新在线 Alpha 合约池，
