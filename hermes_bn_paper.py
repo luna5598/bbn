@@ -14,6 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent/"research/alpha_marketwid
 from beijing import stamp
 import continuation_watch as C
 import extended_retest as X
+import surge_watch as S
 from hermes_bn_marketwide import configure_proxy
 from paper_feed import PublicFeed, now_ms
 from paper_runner import MINUTE, due, initial, migrate_calendar, status, tick
@@ -28,8 +29,37 @@ def save(path, state):
     tmp.replace(path)
 
 
+def observation_lines(output):
+    """Fold only simultaneous bullish observations. Preserve each event in the ledger."""
+    keys = {(e["at"], e["symbol"]) for e in output if e["kind"] in S.KINDS}
+    groups = {}
+    for i, e in enumerate(output):
+        key = e["at"], e.get("symbol")
+        kind = e["kind"]
+        compatible = (kind in S.KINDS+X.KINDS+C.KINDS+("restart", "restart_break")
+                      or (kind == "lite" and e.get("observation", {}).get("side") == "多"))
+        groups.setdefault(key if compatible and key in keys else i, []).append(e)
+    for parts in groups.values():
+        if len(parts) == 1:
+            yield parts[0]["text"]
+            continue
+        labels = {"lite": "轻量异动", "surge_early": "日内大涨观察",
+                  "restart": "接近昨高", "continuation_early": "强市整理", "extended_touch": "扩展回踩"}
+        primary = next(e for e in parts if e["kind"] in S.KINDS)
+        lines = [primary["text"]]
+        for e in parts:
+            if e is primary:
+                continue
+            # Condense duplicate heads-ups, retain independent confirmation details.
+            if e["kind"] in labels and e["kind"] != "restart":
+                lines.append("同时触发 · "+labels[e["kind"]])
+            else:
+                lines.append(e["text"])
+        yield "\n".join(lines)
+
+
 def emit(path, state, *, restart=None, recheck=None, extended=None, continuation=None,
-         lite=None, watch_b=None, prealerts=None):
+         lite=None, watch_b=None, prealerts=None, surge=None):
     if not state["outbox"]:
         return False
     ready = now_ms()
@@ -57,6 +87,12 @@ def emit(path, state, *, restart=None, recheck=None, extended=None, continuation
                 info[key] = info.get(key, 0)+1
                 continue
         expired = ready >= item["at"]+MINUTE
+        if item["kind"] in S.KINDS:
+            info = state["surge"]
+            mode = info["mode"] if surge is None else surge
+            if expired or mode != "notify":
+                S.count(info, "stale" if expired else "suppressed")
+                continue
         if item["kind"] in C.KINDS:
             info = state["continuation"]
             mode = info["mode"] if continuation is None else continuation
@@ -83,7 +119,7 @@ def emit(path, state, *, restart=None, recheck=None, extended=None, continuation
         save(path, state)
         return False
     label = stamp(ready, seconds=True)
-    manual = ("watch_b", "lite", "restart", "restart_break", "restart_recheck")+X.KINDS+C.KINDS
+    manual = ("watch_b", "lite", "restart", "restart_break", "restart_recheck")+X.KINDS+C.KINDS+S.KINDS
     channel = "人工观察" if all(e["kind"] in manual for e in fresh) else "模拟盘"
     lines = [f"BBN Alpha {channel} · {label} 北京时间"]
     # Keep the saved queue untouched if stdout fails before the ledger is committed.
@@ -96,7 +132,7 @@ def emit(path, state, *, restart=None, recheck=None, extended=None, continuation
         item["ready_delay_ms"] = ready-item["at"]
         annotate_output(item, ready)
         output.append(item)
-        lines.append(item["text"])
+    lines.extend(observation_lines(output))
     print("\n\n".join(lines), flush=True)
     flushed = now_ms()
     for item in output:
@@ -143,17 +179,17 @@ def claim(path, directory, at):
 
 
 def process(path, state, at, prealerts, watch_b, market_root, lite, restart="off", guide=None, cap=None,
-            recheck=False, extended="off", continuation="off"):
+            recheck=False, extended="off", continuation="off", surge="off"):
     emitted = emit(path, state, restart=restart, recheck=recheck, extended=extended,
-                   continuation=continuation, lite=lite, watch_b=watch_b, prealerts=prealerts)
-    if not due(state, at, prealerts=prealerts, lite=lite, restart=restart, continuation=continuation):
+                   continuation=continuation, lite=lite, watch_b=watch_b, prealerts=prealerts, surge=surge)
+    if not due(state, at, prealerts=prealerts, lite=lite, restart=restart, continuation=continuation, surge=surge):
         return
     # Allow a just-closed candle to become available. Never shift the signal clock.
     time.sleep(max(0, (at+2000-now_ms())/1000))
     configure_proxy()
     errors = tick(state, PublicFeed(lite=lite != "off"), at, prealerts=prealerts,
                   watch_b=watch_b, lite=lite, restart=restart, guide=guide, cap=cap, recheck=recheck,
-                  extended=extended, continuation=continuation)
+                  extended=extended, continuation=continuation, surge=surge)
     link_alerts(state["outbox"], market_root)
     save(path, state)
     emitted = emit(path, state) or emitted
@@ -166,7 +202,7 @@ def process(path, state, at, prealerts, watch_b, market_root, lite, restart="off
 
 
 def run(directory, *, prealerts=True, watch_b=False, report=False, skips=False, isolated=False, lite="off",
-        restart="off", guide=None, cap=None, recheck=False, extended="off", continuation="off"):
+        restart="off", guide=None, cap=None, recheck=False, extended="off", continuation="off", surge="off"):
     directory = directory.expanduser().resolve()
     directory.mkdir(exist_ok=True, parents=True)
     path = directory/"paper.json"
@@ -199,7 +235,7 @@ def run(directory, *, prealerts=True, watch_b=False, report=False, skips=False, 
             if claim(lease, directory, at):
                 market_root = directory if isolated else Path(os.environ.get("BN_STATE_DIR", root))
                 return process(path, state, at, prealerts, watch_b, market_root, lite, restart, guide, cap,
-                               recheck=recheck, extended=extended, continuation=continuation)
+                               recheck=recheck, extended=extended, continuation=continuation, surge=surge)
 
 
 def main():
@@ -214,6 +250,8 @@ def main():
                         help="Show confirmed B signals with >=60%% directional taker flow for manual review only")
     parser.add_argument("--lite-radar", choices=("off", "log", "notify"), default="off",
                         help="Optional early five-minute observations. Log locally or notify for manual review.")
+    parser.add_argument("--surge-watch", choices=("off", "log", "notify"), default="off",
+                        help="Track the first three Beijing-day 8%% moves and volume/OI breakouts. No orders.")
     parser.add_argument("--restart-watch", choices=("off", "log", "notify"), default="off",
                         help="Watch Beijing-day pullbacks and confirmed breaks of yesterday's high. No orders.")
     parser.add_argument("--restart-recheck", action="store_true",
@@ -254,7 +292,7 @@ def main():
         return run(args.state or default, prealerts=not args.no_prealerts, watch_b=args.watch_b, report=args.status,
                    skips=args.skips, isolated=args.isolated, lite=args.lite_radar,
                    restart=args.restart_watch, guide=guide, cap=cap, recheck=args.restart_recheck,
-                   extended=args.extended_retest, continuation=args.continuation_watch)
+                   extended=args.extended_retest, continuation=args.continuation_watch, surge=args.surge_watch)
     except (OSError, ValueError, KeyError, TypeError) as exc:
         print(f"BBN 模拟盘运行失败 | {exc}", file=sys.stderr)
         return 1

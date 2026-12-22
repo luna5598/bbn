@@ -89,10 +89,15 @@ def snapshot(shape, bars, day, quarter):
     return advance(base, bars[i:], quarter)
 
 
+def tier(rise):
+    # Context for manual review, independent of the A/B entry grade.
+    return "S" if rise >= .30-1e-12 else "A" if rise >= .15-1e-12 else "普通"
+
+
 def render(row):
     ratio = (f"成交额为前12根中位数的 {row['quote']/row['median']:.2f} 倍"
              if row["median"] else "前12根成交额中位数为零")
-    return (f"二次启动观察｜{row['symbol']}｜尚未突破昨高 · 仅供人工观察\n"
+    return (f"二次启动观察｜{row['symbol']}｜尚未突破昨高 · 昨冲高{tier(row['rise'])}档 · 仅供人工观察\n"
             f"昨日冲高 {row['rise']:+.1%} 后回撤 {row['draw']:.1%} · 昨高 {row['high']:.9g}\n"
             f"5分钟收盘 {row['price']:.9g} · 距昨高 {1-row['price']/row['high']:.2%}"
             f" · 主动买入 {row['buy']:.1%} · {ratio}\n{range_note(row)}")
@@ -113,7 +118,10 @@ def confirm_break(state, symbol, row, now):
     item = dict(symbol=symbol, day=early["day"], high=early["high"], at=now, price=row["close"],
                 elapsed_min=(now-early["at"])//MINUTE, excess_pct=100*(row["close"]/early["high"]-1),
                 hour_range_pct=hour_range(row),
-                early_at=early["at"], early_price=early["price"], mode="notify" if notify else "log")
+                early_at=early["at"], early_price=early["price"],
+                rise=early.get("rise", row.get("rise")), mode="notify" if notify else "log")
+    if item["rise"] is not None:
+        item["tier"] = tier(item["rise"])
     info["breaks"] = info.get("breaks", 0)+1
     recent = info.setdefault("recent_breaks", [])
     recent.append(item)
@@ -128,6 +136,8 @@ def confirm_break(state, symbol, row, now):
                 f"前次观察 {stamp(early['at'])} · 观察价 {early['price']:.9g}"
                 f" · 至今 {item['price']/early['price']-1:+.2%}")
         event = dict(kind="restart_break", at=now, symbol=symbol, text=text, observation=item.copy())
+        if "tier" in item:
+            event["text"] += f"\n昨冲高{item['tier']}档 · 昨日涨幅峰值 {item['rise']:+.1%}"
         if state.get("risk_guide"):
             RiskGuide(**state["risk_guide"]).annotate_break(event, item["price"])
         state["outbox"].append(event)

@@ -13,6 +13,7 @@ import paper_timing as timing
 import radar_link
 import regime_check as R
 import restart_watch as W
+import surge_watch as S
 from first_move import FIVE, HOLD, MINUTE, Q, WAIT
 from manual_outcomes import settle_one
 from paper_feed import DATA_ERRORS, bounded_call, now_ms, retryable
@@ -359,11 +360,13 @@ def panel_due(state, now):
             (not failed["retried"] and now >= failed["at"]+FIVE and now % FIVE == 0))
 
 
-def due(state, now, *, prealerts=True, lite="off", restart="off", continuation="off"):
+def due(state, now, *, prealerts=True, lite="off", restart="off", continuation="off", surge="off"):
     """A scheduler tick is not a scan. No API calls on idle minutes."""
     if now <= state["last"] or now < state["retry_after"]:
         return False
     if state["positions"] or state["pending"] or panel_due(state, now):
+        return True
+    if surge != "off" and S.due(state, now):
         return True
     if continuation != "off" and C.due(state, now):
         return True
@@ -458,6 +461,7 @@ def restart_tick(state, feed, now, clock, history, shared, idle):
             shared = W.scan(state, feed, now, clock, shared, idle and not state["pending"])
         if state.get("restart_recheck"):
             W.recheck(state, feed, now, clock, history, shared, idle)
+        return shared
     except DATA_ERRORS as exc:
         info = state.setdefault("restart", {"recent": []})
         info["failures"] = info.get("failures", 0)+1
@@ -465,11 +469,11 @@ def restart_tick(state, feed, now, clock, history, shared, idle):
 
 
 def tick(state, feed, now, *, clock=now_ms, prealerts=True, watch_b=False, lite="off",
-         restart="off", guide=None, cap=None, recheck=False, extended="off", continuation="off"):
+         restart="off", guide=None, cap=None, recheck=False, extended="off", continuation="off", surge="off"):
     """Consume a single minute. Catch up exits, but never backfill missed entries."""
     if now % MINUTE:
         raise ValueError("Expected a minute boundary")
-    if not due(state, now, prealerts=prealerts, lite=lite, restart=restart, continuation=continuation):
+    if not due(state, now, prealerts=prealerts, lite=lite, restart=restart, continuation=continuation, surge=surge):
         return []
     state["watch_b_enabled"] = watch_b
     state["lite_mode"] = lite
@@ -540,7 +544,7 @@ def tick(state, feed, now, *, clock=now_ms, prealerts=True, watch_b=False, lite=
             state.pop("panel_failure", None)
             panels[str(quarter)] = latest
             new_panel = latest
-            if restart != "off":
+            if restart != "off" or surge != "off":
                 history = getattr(feed, "history", None)
             state["scan_ms"] = clock()-started
             state["queue"].extend(dict(s) for s in latest["sources"])
@@ -588,11 +592,12 @@ def tick(state, feed, now, *, clock=now_ms, prealerts=True, watch_b=False, lite=
             and L.due(state, now)):
         shared = lite_tick(state, feed, now, lite, clock)
     if restart != "off" and str(quarter) in panels:
-        restart_tick(state, feed, now, clock, history, shared, not errors and not state["outbox"])
+        shared = restart_tick(state, feed, now, clock, history, shared, not errors and not state["outbox"])
     X.tick(state, now, extended, guide)
     C.tick(state, feed, now, clock, continuation, guide, new_panel, not errors)
     if not errors and (extended != "off" or continuation != "off"):
         settle_one(state, feed, now, clock)
+    S.tick(state, feed, now, clock, surge, history, shared, guide, not errors)
     expire(state, now, inclusive=True)
     state["last"] = now
     state["retry_after"] = feed.retry_after
@@ -612,7 +617,7 @@ def status(state):
                 last_tick_bjt=stamp(state["last"]) if state["last"] else None,
                 last_panel_bjt=stamp(panel["at"]) if panel.get("at") else None,
                 lite_radar=L.status(state, stamp), extended_retest=X.status(state),
-                continuation_watch=C.status(state),
+                continuation_watch=C.status(state), surge_watch=S.status(state),
                 restart_watch=W.status(state, stamp), risk_guide=state.get("risk_guide"),
                 risk_cap=state.get("risk_cap"),
                 radar_contexts=len(linked), radar_matches=len(matches),
