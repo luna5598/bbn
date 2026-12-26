@@ -109,7 +109,7 @@ def opening_break(symbol, panel, minute):
     return (t, high, low, active, recent), None
 
 
-def evaluate(symbol, panel, history, minute, *, listed=UNIVERSE):
+def evaluate(symbol, panel, history, minute, *, listed=UNIVERSE, min_rvol=2.0):
     """Return only a confirmation due now. History is 10 cumulative quote curves."""
     candidate, reason = opening_break(symbol, panel, minute)
     if candidate is None:
@@ -123,7 +123,7 @@ def evaluate(symbol, panel, history, minute, *, listed=UNIVERSE):
     if base <= 0:
         return None, "基线为零"
     rvol = sum(b.quote for b in bars[:t])/base
-    if rvol < 2:
+    if rvol < min_rvol:
         return None, "量比不足"
 
     side = 1 if bars[j].close > high else -1

@@ -32,6 +32,7 @@ def start(alert, bars, minute, margin, step):
     return dict(reference=reference, side=alert["side"], start=minute, through=minute,
                 notional=notional, step=step, initial=initial,
                 atr=dict(stop=initial, events=[]),
+                lock20=dict(stop=initial, events=[]),
                 ladder=dict(stop=-notional * .06, events=[]))
 
 
@@ -67,11 +68,13 @@ def _update(watch, key, minute, bar, width):
             reason = "触及原线"
         elif close >= 100:
             new = max(old, 50)
+        elif key == "lock20" and close >= 50:
+            new = max(old, 20)
         elif close >= 25:
             new = max(old, 10)
         elif high >= 25:
             new = max(old, 5)
-        elif key == "atr" and width is not None:
+        elif key in ("atr", "lock20") and width is not None:
             candidate = round(-watch["notional"] * width, 8)
             if candidate - old >= watch["step"]:
                 new = max(old, candidate)
@@ -86,6 +89,10 @@ def _update(watch, key, minute, bar, width):
         return
     if reason:
         track["end"] = minute
+        # Compare exits on the same confirmation reference. Gaps fill at the
+        # worse open, a line crossed when raised exits at that close.
+        track["result_u"] = (min(old, cash(bar.op)) if reason == "触及原线"
+                             else close if bar.trades else None)
     track["stop"] = new
     track["events"].append(dict(minute=minute, stop=new, price=price(watch, new),
                                 close=bar.close if bar.trades else None,
@@ -100,8 +107,9 @@ def advance(watch, bars):
     end = min(len(bars), watch["start"] + HORIZON)
     for minute in range(before + 1, end + 1):
         width = distance(bars[minute-6:minute], watch["reference"])
-        for key in ("atr", "ladder"):
-            if "end" not in watch[key]:
+        # The shadow can only be tighter than ATR. Old ledgers have no shadow.
+        for key in ("atr", "ladder", "lock20"):
+            if key in watch and "end" not in watch[key]:
                 _update(watch, key, minute, bars[minute-1], width)
         watch["through"] = minute
         if not active(watch):
