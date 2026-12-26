@@ -14,12 +14,54 @@ from bn_phase_engine.us_open import (BENCH, MINUTE, NY, STOCKS, evaluate,
                                      history_days, opening, session)
 from bn_phase_engine.us_observe import MARKET, activity, classify, first_move
 
-# Keep heavy traffic away from the formal scanner's 1.5 s start + 8 s budget.
+# Keep room for the next formal tick even after a late scheduler start.
 OFFSET_MS = 10_000
 WARM_BATCH = 120
 MANUAL_BATCH = 500
 BUDGET = 25
+STOP_MS = 50_000
+START_GRACE = .4
+PRIMARY_WAIT = 10.
 MIN_COVERAGE = .90
+
+
+def wait_for_primary(directory, day, minute, at, tick, manual=False):
+    """Never take the formal lock, even briefly. A busy lock would drop its tick."""
+    cutoff = opening(day)+minute*MINUTE
+    started = time.monotonic()
+    # Limit polling when a single-worker scheduler dispatched us first.
+    limit = min(PRIMARY_WAIT, (cutoff+STOP_MS-at)/1000)
+    while True:
+        try:
+            state = live.read_json(directory/"us-open.json", {})
+            if state.get("retry_after", 0) > at:
+                return "正式任务限流冷却"
+            if manual or minute < -5:
+                return None
+            same = state.get("day") == str(day)
+            current = state.get("ticks", {}).get(str(minute)) if same else None
+            if current:
+                status = tick["primary_status"] = current.get("status")
+                if status not in ("ok", "partial", "committed"):
+                    return "正式任务失败或待重试"
+                return None
+            if (minute < 6 and same and state.get("warm")
+                    and state.get("warm_count") == len(STOCKS)):
+                return None
+            try:
+                stamp = (directory/"us-open.lock").stat().st_mtime_ns//1_000_000
+            except FileNotFoundError:
+                stamp = 0
+            running = cutoff <= stamp < cutoff+MINUTE
+            # Risk monitoring is optional. No formal tick is due if it is off.
+            if minute > 16 and not running:
+                return None
+        except (OSError, ValueError, TypeError, AttributeError):
+            return "正式任务状态不可读"
+        elapsed = time.monotonic()-started
+        if elapsed >= limit or (not running and elapsed >= START_GRACE):
+            return "未等到正式任务完成"
+        time.sleep(min(.1, limit-elapsed))
 
 
 def universe(info, days):
@@ -165,6 +207,9 @@ def run(directory, *, mode="log", margin=250, warmup=False, status=False):
     at = live.now_ms()
     day = datetime.fromtimestamp(at/1000, NY).date()
     minute = (at-opening(day))//MINUTE
+    if warmup and -7 <= minute <= 16 and session(day):
+        print(json.dumps({"error": "正式扫描时段暂停手动预热"}, ensure_ascii=False))
+        return 1
     if not warmup and (not -25 <= minute <= risk.LAST_MINUTE or not session(day)):
         return
     directory.mkdir(parents=True, exist_ok=True)
@@ -195,22 +240,40 @@ def run(directory, *, mode="log", margin=250, warmup=False, status=False):
         tick = state["ticks"][key] = dict(errors={}, results={}, mode=mode)
         cutoff = opening(day)+minute*MINUTE
         found = []
+        primary = directory.parent/"us-open"
+        started = time.monotonic()
         if at < state["retry_after"]:
             tick["error"] = "限流冷却"
+        elif not warmup and at >= cutoff+STOP_MS:
+            tick["error"] = "启动过晚，预留下一分钟"
         else:
-            live.configure_proxy()
-            feed = live.PublicFeed()
-            if not warmup and at < cutoff+OFFSET_MS:
-                time.sleep((cutoff+OFFSET_MS-at)/1000)
-            budget = 90 if warmup else min(BUDGET, (cutoff+MINUTE-live.now_ms())/1000-1)
-            try:
-                found = scan(feed, state, day, minute, tick, time.monotonic()+budget, warmup)
-            except live.DATA_ERRORS as exc:
-                tick["error"] = live.error_name(exc)
-            state["retry_after"] = feed.retry_after
-            if feed.abort.is_set():
-                tick["error"] = "行情请求暂停"
-                found = []
+            error = wait_for_primary(primary, day, minute, at, tick, warmup)
+            tick["primary_wait_ms"] = round((time.monotonic()-started)*1000)
+            if error:
+                tick["error"] = error
+        if "error" not in tick:
+            if not warmup:
+                delay = (cutoff+OFFSET_MS-at-tick["primary_wait_ms"])/1000
+                if delay > 0:
+                    time.sleep(delay)
+            now = live.now_ms()
+            budget = 90 if warmup else min(BUDGET, (cutoff+STOP_MS-now)/1000)
+            if not warmup:
+                tick["start_delay_ms"] = now-cutoff
+            if budget <= 0:
+                tick["error"] = "启动过晚，预留下一分钟"
+            else:
+                deadline = time.monotonic()+budget
+                live.configure_proxy()
+                feed = live.PublicFeed()
+                try:
+                    found = scan(feed, state, day, minute, tick, deadline, warmup)
+                except live.DATA_ERRORS as exc:
+                    tick["error"] = live.error_name(exc)
+                state["retry_after"] = feed.retry_after
+                if feed.abort.is_set():
+                    tick["error"] = "行情请求暂停"
+                    found = []
         finished = live.now_ms()
         tick["finished"] = live.stamp(finished, seconds=True)
         if not warmup:

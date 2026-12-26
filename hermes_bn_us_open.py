@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
 from itertools import accumulate
 import json
+import os
 from pathlib import Path
 import sys
 import time
@@ -316,6 +317,13 @@ def run(directory, *, warmup=False, status=False, risk="off", margin=250, risk_s
                   and at < opening(day)+(minute+1)*MINUTE-500)
         if not warmup and ((previous is not None and not resume) or (minute < 6 and ready)):
             return
+        # A read-only hint for the optional observer. Never wait for it, or
+        # require its state to exist. Only our saved tick proves completion.
+        if not warmup:
+            try:
+                os.utime(directory/"us-open.lock", times=(at/1000, at/1000))
+            except OSError:
+                pass
         started = time.monotonic()
         tick = dict(at=stamp(at, seconds=True), errors={}, results={}, attempts=int(resume))
         if resume:

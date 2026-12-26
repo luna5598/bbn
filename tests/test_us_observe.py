@@ -138,7 +138,12 @@ class Scheduler(unittest.TestCase):
     def setUp(self):
         root = tempfile.TemporaryDirectory()
         self.addCleanup(root.cleanup)
-        self.path = Path(root.name)
+        self.path = Path(root.name)/"us-observe"
+        self.path.mkdir()
+        self.main = Path(root.name)/"us-open"
+        self.main.mkdir()
+        self.primary = self.main/"us-open.json"
+        cli.live.save(self.primary, dict(day=str(DAY), ticks={"6": {"status": "ok"}}))
         self.file = self.path/"observe.json"
         self.feed = ObservationFeed()
         self.cache = {str(d): dict.fromkeys(obs.MARKET, row)
@@ -156,6 +161,53 @@ class Scheduler(unittest.TestCase):
                                                              finish or self.feed.at]):
             cli.run(self.path, **kwargs)
         return output.getvalue()
+
+    def test_wait_for_busy_primary_without_taking_its_lock(self):
+        import os
+        self.primary.unlink()
+        marker = self.main/"us-open.lock"
+        with cli.live.try_lock(marker) as locked:
+            self.assertTrue(locked)
+            os.utime(marker, times=(self.feed.at/1000, self.feed.at/1000))
+
+            def finish_primary(_):
+                self.assertFalse(self.feed.calls)
+                cli.live.save(self.primary, dict(day=str(DAY), ticks={"6": {"status": "committed"}}))
+
+            with patch.object(cli, "START_GRACE", 0), patch.object(cli.time, "sleep", finish_primary):
+                self.assertIn(IREN, self.tick(mode="notify"))
+        tick = json.loads(self.file.read_text())["ticks"]["6"]
+        self.assertEqual(tick["primary_status"], "committed")
+
+    def test_primary_missing_stale_failed_or_cooling_suppresses_requests(self):
+        cases = [
+            ({}, "未等到"),
+            (dict(day="2026-12-18", ticks={"6": {"status": "ok"}}), "未等到"),
+            (dict(day=str(DAY), ticks={"5": {"status": "ok"}}), "未等到"),
+            (dict(day=str(DAY), ticks={"6": {"status": "retryable"}}), "待重试"),
+            (dict(day=str(DAY), ticks={"6": {"status": "failed"}}), "失败"),
+            (dict(day=str(DAY), retry_after=self.feed.at+1000), "限流"),
+        ]
+        for state, message in cases:
+            with self.subTest(state=state), patch.object(cli, "START_GRACE", 0):
+                self.seed()
+                cli.live.save(self.primary, state)
+                self.assertFalse(self.tick(mode="notify"))
+                self.assertIn(message, json.loads(self.file.read_text())["ticks"]["6"]["error"])
+                self.assertFalse(self.feed.calls)
+
+    def test_protect_next_tick_and_forbid_manual_warmup_at_open(self):
+        self.assertIn("暂停手动预热", self.tick(warmup=True))
+        self.feed.at = START+6*MINUTE+cli.STOP_MS
+        self.assertFalse(self.tick(mode="notify"))
+        self.assertFalse(self.feed.calls)
+        self.assertIn("过晚", json.loads(self.file.read_text())["ticks"]["6"]["error"])
+
+    def test_ready_primary_need_not_emit_premarket_tick(self):
+        self.feed.at = START-2*MINUTE+11000
+        cli.live.save(self.primary, dict(day=str(DAY), warm=True, warm_count=36, ticks={}))
+        self.assertFalse(self.tick())
+        self.assertTrue(json.loads(self.file.read_text())["warm"])
 
     def test_independent_notice_deduplicated_and_catch_up(self):
         self.assertIn("IRENUSDT 多", self.tick(mode="notify"))
@@ -194,7 +246,8 @@ class Scheduler(unittest.TestCase):
         self.feed.at = START-25*MINUTE
         with patch.object(cli.time, "sleep") as sleep:
             self.assertFalse(self.tick())
-            sleep.assert_called_once_with(10.)
+            sleep.assert_called_once()
+            self.assertAlmostEqual(sleep.call_args.args[0], 10., delta=.25)
         self.assertEqual(self.feed.calls.count(cli.live.API+"klines"), cli.WARM_BATCH)
         status = json.loads(self.file.read_text())
         self.assertEqual(status["ticks"]["-25"]["ready"], cli.WARM_BATCH//10)
