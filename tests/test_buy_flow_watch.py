@@ -206,3 +206,53 @@ class BuyFlowTests(unittest.TestCase):
         self.assertEqual(summary["total"]["closed"], 1)
         self.assertEqual(summary["first_ten_priority"]["pnl_u"], 12.5)
         self.assertEqual(summary["sustained"]["samples"], 1)
+
+
+class DailyMoveRegressionTests(unittest.TestCase):
+    def test_busy_complete_batch_grades_both_watches_without_io(self):
+        for offset in (1, 2):
+            with self.subTest(offset=offset):
+                state, feed = B.initial(), Market()
+                now = D+offset*F
+                feed.data = {now-F: move(now-F, 108)}
+                B.tick(state, feed, D, clock=lambda: D+2000, surge="notify", buy_flow="notify")
+                state["pending"] = [{"symbol": "OTHER"}]
+                shared = {SYM: feed.window(now, offset)}
+                for mod in (B.S, BF):
+                    mod.tick(state, feed, now, lambda: now+2000, "notify", None, shared, None, True)
+                self.assertEqual([e["kind"] for e in state["outbox"]], ["surge_early", "buy_flow"])
+                self.assertEqual(state["outbox"][-1]["observation"]["tier"], "priority")
+                self.assertEqual(feed.calls, [])
+                for key in ("surge", "buy_flow"):
+                    self.assertEqual(state[key]["slots"], [SYM])
+                    self.assertNotIn("scan_error", state[key])
+
+    def test_busy_does_not_accept_missing_stale_or_late_data(self):
+        from daily_moves import partial_bars
+        now, feed = D+F, Market()
+        for shared, delay, deadline in (({}, 2000, 0), ({SYM: [move(D-F)]}, 2000, 0),
+                                        ({SYM: [move(D)]}, 50000, 0),
+                                        ({SYM: [move(D)]}, 6000, now+6000)):
+            with self.assertRaises(ValueError):
+                partial_bars({SYM}, feed, now, lambda: now+delay, shared, deadline)
+        self.assertEqual(feed.calls, [])
+
+    def test_decimal_boundaries_in_full_and_partial_ranking(self):
+        from daily_moves import panel_hits, partial_hits
+        for factor, op, close, high, expected in (
+                (1.06, .22, .2332, .2332, True),  # EDGEUSDT
+                (1.06, .22, .2331999999999999, .2332, False),
+                (1.08, .003, .00324, .00324, True),
+                (1.08, .003, .00323999, .00324, False),
+                (1.06, .083, .09, .0996, False),
+                (1.08, .083, .09, .09959999, True)):
+            with self.subTest(factor=factor, close=close, high=high):
+                b = candle(D, op, close, high)
+                pool = {SYM: None}
+                partial = partial_hits(pool, {SYM: [b]}, factor)
+                feed = Market()
+                feed.data = {D: b, D+F: candle(D+F, op, op), D+2*F: candle(D+2*F, op, op)}
+                history = {SYM: (0, feed.window(D+3*F, 384))}
+                _, full = panel_hits(history, [], D, D, D+3*F, factor)
+                want = [(D+F, SYM, op, close)] if expected else []
+                self.assertEqual((partial, full), (want, want))
