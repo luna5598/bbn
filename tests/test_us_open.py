@@ -442,3 +442,80 @@ class Scheduler(unittest.TestCase):
         self.assertFalse(self.tick(START+6*MINUTE-500))
         self.assertFalse(self.feed.calls)
         self.assertIn("S级 NVDAUSDT", self.tick(self.feed.at))
+
+    def test_transient_scan_failure_recovers_once_without_duplicate_alerts(self):
+        original = cli.scan
+        attempts = []
+
+        def fail_once(*args):
+            attempts.append(args[5])
+            if len(attempts) == 1:
+                raise TimeoutError()
+            return original(*args)
+
+        with patch.object(cli, "scan", side_effect=fail_once), patch.object(cli.time, "sleep"):
+            text = self.tick(self.feed.at, risk="notify")
+            self.assertIn("S级 NVDAUSDT", text)
+            self.assertFalse(self.tick(self.feed.at, risk="notify"))
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(attempts[0], attempts[1])
+        state = json.loads(self.tick(self.feed.at, status=True))
+        tick = state["ticks"]["6"]
+        self.assertEqual((tick["status"], tick["attempts"]), ("committed", 2))
+        self.assertEqual(tick["previous_error"], "TimeoutError")
+        self.assertNotIn("error", tick)
+        self.assertEqual(len(state["risk"]), 2)
+
+    def test_retry_exhaustion_and_rate_limit_are_terminal(self):
+        with patch.object(cli, "scan", side_effect=TimeoutError()) as scan, patch.object(cli.time, "sleep"):
+            for _ in range(3):
+                self.assertFalse(self.tick(self.feed.at))
+            self.assertEqual(scan.call_count, 2)
+            self.assertEqual(json.loads(self.tick(self.feed.at, status=True))["ticks"]["6"]["status"], "failed")
+            self.feed.retry_after = self.feed.at+3*MINUTE
+            self.assertFalse(self.tick(self.feed.at+MINUTE))
+            self.assertEqual(scan.call_count, 3)
+            self.assertFalse(self.tick(self.feed.at+2*MINUTE))
+            self.assertEqual(scan.call_count, 3)
+
+    def test_budget_exhaustion_allows_one_same_minute_reentry(self):
+        with patch.object(cli, "LIVE_BUDGET", 0):
+            self.assertFalse(self.tick(self.feed.at))
+        tick = json.loads(self.tick(self.feed.at, status=True))["ticks"]["6"]
+        self.assertEqual(tick["status"], "retryable")
+        self.assertIn("S级 NVDAUSDT", self.tick(self.feed.at+9000))
+        self.assertFalse(self.tick(self.feed.at+10000))
+        tick = json.loads(self.tick(self.feed.at, status=True))["ticks"]["6"]
+        self.assertEqual(tick["attempts"], 2)
+
+    def test_retry_reuses_live_bars_after_benchmark_timeout(self):
+        original = self.feed.get
+        seen = []
+
+        def read(url, **params):
+            if params.get("startTime") == START:
+                symbol = params["symbol"]
+                seen.append(symbol)
+                if symbol == BENCH and seen.count(BENCH) <= 2:
+                    raise TimeoutError()
+            return original(url, **params)
+
+        with patch.object(self.feed, "get", side_effect=read), patch.object(cli.time, "sleep"):
+            self.assertIn("S级 NVDAUSDT", self.tick(self.feed.at))
+        self.assertEqual(seen.count(BENCH), 3)
+        self.assertEqual(seen.count("NVDAUSDT"), 1)
+        tick = json.loads(self.tick(self.feed.at, status=True))["ticks"]["6"]
+        self.assertFalse(tick["errors"])
+        self.assertEqual(tick["live_ok"], len(UNIVERSE))
+        self.assertEqual(tick["live_reused"], len(UNIVERSE)-1)
+
+    def test_late_or_legacy_tick_cannot_be_replayed(self):
+        with patch.object(cli, "scan", side_effect=TimeoutError()) as scan:
+            self.assertFalse(self.tick(START+7*MINUTE-100))
+            self.assertEqual(scan.call_count, 1)
+        path = self.path/"us-open.json"
+        state = json.loads(path.read_text())
+        state["ticks"]["6"] = {"results": {}}
+        path.write_text(json.dumps(state))
+        self.assertFalse(self.tick(self.feed.at))
+        self.assertFalse(self.feed.calls)

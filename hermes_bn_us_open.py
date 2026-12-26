@@ -23,6 +23,7 @@ LIVE_WORKERS = 20
 LIVE_BUDGET = 8.0
 LIVE_TIMEOUT = 2.0
 BACKFILL_BUDGET = 2.0
+SCAN_RETRY_DELAY = .3
 
 
 def roster(info):
@@ -158,14 +159,16 @@ def scan(feed, state, day, minute, tick, deadline, panel, tracked):
                 raise
             # A roster outage must not stop monitoring earlier confirmations.
             tick["error"] = "合约列表异常 " + error_name(exc)
+            tick["transient"] = retryable(exc)
         tick["missing"] = [s for s in UNIVERSE if s not in symbols]
     if live:
         # Do not leave the common benchmark or active watches in the last batch.
         targets = tracked
         if BENCH in symbols:
             targets = dict.fromkeys([BENCH, *(s for s in tracked if s in symbols), *symbols])
-        jobs = [(s, day, minute) for s in targets]
-        tick["live_requested"] = len(jobs)
+        jobs = [(s, day, minute) for s in targets if s not in panel]
+        tick["live_requested"] = len(targets)
+        tick["live_reused"] = len(targets)-len(jobs)
         for (s, _, _), bars in collect(feed, jobs, deadline, errors, live=True):
             panel[s] = bars
         tick["live_ok"] = len(panel)
@@ -173,6 +176,9 @@ def scan(feed, state, day, minute, tick, deadline, panel, tracked):
             return []
         if BENCH not in panel:
             tick.setdefault("error", "缺 QQQ 行情")
+            reason = errors.get(f"{BENCH} {day}")
+            if reason and not reason.startswith("HTTP 4"):
+                tick["transient"] = True
             return []
 
     days = history_days(day)
@@ -210,6 +216,34 @@ def scan(feed, state, day, minute, tick, deadline, panel, tracked):
         if alert:
             alerts.append(alert)
     return sorted(alerts, key=lambda a: (a["grade"] != "S", -a["rvol"], a["symbol"]))
+
+
+def scan_attempts(feed, state, day, minute, tick, deadline, panel, tracked):
+    """Retry a failed live scan once, before committing alerts or advancing risk."""
+    while True:
+        tick["attempts"] += 1
+        try:
+            alerts = scan(feed, state, day, minute, tick, deadline, panel, tracked)
+        except DATA_ERRORS as exc:
+            alerts = []
+            tick["error"] = error_name(exc)
+            tick["transient"] = retryable(exc)
+        transient = tick.pop("transient", False)
+        if (minute < 6 or not transient or alerts or tick["attempts"] >= 2
+                or feed.retry_after or feed.abort.is_set()):
+            return alerts
+        if deadline-time.monotonic() <= SCAN_RETRY_DELAY:
+            # A later invocation may still fit in this minute, but never replay
+            # a tick that already supplied bars to the risk tracker.
+            if not any(s in panel for s in tracked):
+                tick["status"] = "retryable"
+            return alerts
+        time.sleep(SCAN_RETRY_DELAY)
+        # Keep only closed bars from this exact minute and reuse the same deadline.
+        retry = dict(at=tick["at"], errors={}, results={}, attempts=tick["attempts"],
+                     previous_error=tick["error"])
+        tick.clear()
+        tick.update(retry)
 
 
 def track(state, panel, alerts, minute, margin, risk_step, tick):
@@ -276,10 +310,16 @@ def run(directory, *, warmup=False, status=False, risk="off", margin=250, risk_s
         ticks = state["ticks"]
         # A same-day upgrade may have a warm flag for only the original 20.
         ready = state.get("warm") and state.get("warm_count") == len(STOCKS)
-        if not warmup and (key in ticks or (minute < 6 and ready)):
+        previous = ticks.get(key)
+        resume = (not warmup and minute >= 6 and previous is not None
+                  and previous.get("status") == "retryable" and previous.get("attempts") == 1
+                  and at < opening(day)+(minute+1)*MINUTE-500)
+        if not warmup and ((previous is not None and not resume) or (minute < 6 and ready)):
             return
         started = time.monotonic()
-        tick = dict(at=stamp(at, seconds=True), errors={}, results={})
+        tick = dict(at=stamp(at, seconds=True), errors={}, results={}, attempts=int(resume))
+        if resume:
+            tick["previous_error"] = previous["error"]
         ticks[key] = tick
         alerts, notices, panel = [], [], {}
         cutoff = opening(day)+minute*MINUTE
@@ -291,20 +331,17 @@ def run(directory, *, warmup=False, status=False, risk="off", margin=250, risk_s
             feed = PublicFeed()
             if live and at-cutoff < 1500:
                 time.sleep((1500-(at-cutoff))/1000)
-            try:
-                if live:
-                    # Leave room for state persistence before the minute expires.
-                    remaining = (cutoff+MINUTE-at)/1000 - .5
-                    deadline = min(time.monotonic()+LIVE_BUDGET, started+remaining)
-                else:
-                    deadline = time.monotonic()+(90 if warmup and minute < 3 else 20)
-                    if minute == 5:
-                        # A late warmup shares the same lock as the first live tick.
-                        deadline = min(deadline, started+(cutoff+MINUTE-at)/1000-1)
-                alerts = scan(feed, state, day, -1 if warmup else minute, tick,
-                              deadline, panel, tracked)
-            except DATA_ERRORS as exc:
-                tick["error"] = error_name(exc)
+            if live:
+                # Leave room for state persistence before the minute expires.
+                remaining = (cutoff+MINUTE-at)/1000 - .5
+                deadline = min(time.monotonic()+LIVE_BUDGET, started+remaining)
+            else:
+                deadline = time.monotonic()+(90 if warmup and minute < 3 else 20)
+                if minute == 5:
+                    # A late warmup shares the same lock as the first live tick.
+                    deadline = min(deadline, started+(cutoff+MINUTE-at)/1000-1)
+            alerts = scan_attempts(feed, state, day, -1 if warmup else minute, tick,
+                                   deadline, panel, tracked)
             state["retry_after"] = feed.retry_after
             if "ready" in tick or not live:
                 state["warm_count"] = tick.get("ready", 0)
@@ -315,7 +352,10 @@ def run(directory, *, warmup=False, status=False, risk="off", margin=250, risk_s
                 tick["start_delay_ms"] = at-cutoff
                 tick["delay_ms"] = finished-cutoff
             tick["finished"] = stamp(finished, seconds=True)
+            if tick.get("status") == "retryable" and finished >= cutoff+MINUTE-500:
+                tick["status"] = "failed"
             if live and not cutoff <= finished < cutoff+MINUTE:
+                tick["status"] = "failed"
                 tick["error"] = "已跨分钟，取消输出"
                 alerts = []
             elif live and risk != "off":
@@ -324,6 +364,10 @@ def run(directory, *, warmup=False, status=False, risk="off", margin=250, risk_s
                     notices = updates
             for alert in alerts:
                 state["alerts"][alert["symbol"]] = dict(alert, confirmed=stamp(cutoff))
+        if alerts or notices:
+            tick["status"] = "committed"
+        elif tick.get("status") != "retryable":
+            tick["status"] = "failed" if tick.get("error") else ("partial" if tick["errors"] else "ok")
         # Persist before stdout so overlapping timers and restarts cannot re-emit.
         save(path, state)
         if warmup:
