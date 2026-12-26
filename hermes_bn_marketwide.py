@@ -34,6 +34,11 @@ def configure_proxy():
         os.environ["https_proxy"] = proxy
 
 
+def beijing(cutoff):
+    stamp = datetime.fromtimestamp(cutoff / 1000, ZoneInfo("Asia/Shanghai"))
+    return f"{stamp:%m-%d %H:%M} 北京时间"
+
+
 def render_alerts(summary, replay, inputs):
     cutoff = summary["closed_scan_ms"]
     lines = []
@@ -62,9 +67,8 @@ def render_alerts(summary, replay, inputs):
         lines.append(f"{alert['symbol']}｜15m 缠论{alert['point']}｜1h 笔向上｜收 {alert['signal_close']:.10g}")
     if not lines:
         return ""
-    stamp = datetime.fromtimestamp(cutoff / 1000, ZoneInfo("Asia/Tokyo"))
     market = "币安全部加密 USDT 永续" if summary["universe_scope"] == "crypto" else "币安 Alpha"
-    header = f"{market}｜{stamp:%m-%d %H:%M} 日本时间｜扫描 {summary['roster']} 个合约"
+    header = f"{market}｜{beijing(cutoff)}｜扫描 {summary['roster']} 个合约"
     return "\n".join([header, *lines])
 
 
@@ -95,12 +99,16 @@ def run(state, scope="online"):
                 capture = fetch(inputs, scope=scope, workers=16)
                 if capture["cutoff_ms"] != cutoff:
                     raise ValueError("币安行情截止与本轮扫描时点不一致")
+                if capture.get("repaired"):
+                    print(beijing(cutoff), scope, "补采成功", json.dumps(capture["repaired"], ensure_ascii=False))
                 if capture["errors"]:
-                    raise ValueError(f"{len(capture['errors'])} 路 K 线采集失败")
+                    details = json.dumps(capture["errors"], ensure_ascii=False)
+                    raise ValueError(f"{beijing(cutoff)} {len(capture['errors'])} 路 K 线采集失败 {details}")
                 analyze(inputs, output, scope)
             summary = json.loads((output / "summary.json").read_text(encoding="utf-8"))
             if summary["excluded_series"]:
-                raise ValueError(f"{len(summary['excluded_series'])} 个合约的 K 线未通过校验")
+                details = json.dumps(summary["excluded_series"], ensure_ascii=False)
+                raise ValueError(f"{beijing(cutoff)} K 线未通过校验 {details}")
             if scan_cutoff(time.time_ns() // 1_000_000) != cutoff:
                 raise ValueError("扫描已超过本轮时点")
             message = render_alerts(summary, unpack(output / "replay.json.gz"), inputs)

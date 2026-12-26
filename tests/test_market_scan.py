@@ -135,3 +135,90 @@ class MarketScanTests(unittest.TestCase):
                 hermes.run(self.root, "crypto")
                 hermes.run(self.root, "crypto")
             self.assertEqual(delivered.getvalue(), "alert\n")
+
+    def test_beijing_time_and_staggered_same_cutoff(self):
+        # 1970-01-01 00:15 UTC = 08:15 Beijing.
+        for minute in (16, 46):
+            self.assertEqual(market.scan_cutoff(minute*60000), market.scan_cutoff((minute+2)*60000))
+        replay = {"rules": {"baseline": {"alerts": []}, "hour_up": {"alerts": [
+            dict(signal_ts=market.Q, symbol="XUSDT", point="一买", signal_close=1)]}}}
+        for scope in ("online", "crypto"):
+            summary = dict(closed_scan_ms=market.Q, universe_scope=scope, roster=1)
+            self.assertIn("01-01 08:15 北京时间", hermes.render_alerts(summary, replay, self.folder))
+
+    def test_final_pass_retries_only_transient_failures(self):
+        calls = []
+
+        def flaky(url):
+            calls.append(parse_qs(urlparse(url).query)["interval"][0])
+            if calls[-1] == "15m" and calls.count("15m") <= 2:
+                raise TimeoutError()
+            return self.response(url)
+
+        with patch.object(market, "request", side_effect=flaky):
+            result = market.fetch(self.folder, scope="crypto", workers=1)
+        self.assertEqual(calls, ["15m", "15m", "1h", "15m"])
+        self.assertFalse(result["errors"])
+        self.assertEqual(result["repaired"], [["SAMPLEUSDT", "15m"]])
+        self.assertEqual(self.fetch(), result)
+
+    def test_empty_timeout_message_still_fails_and_leaves_detail(self):
+        with patch.object(market, "request", side_effect=TimeoutError()):
+            result = market.fetch(self.folder, scope="crypto", workers=2)
+        self.assertEqual(len(result["errors"]), 2)
+        self.assertEqual(result["errors"][0], ["SAMPLEUSDT", "15m", "TimeoutError"])
+        with patch.object(hermes.time, "time_ns", return_value=SERVER*1_000_000), \
+                patch.object(hermes, "configure_proxy"), patch.object(hermes, "fetch", return_value=result), \
+                patch.object(hermes, "analyze") as analyze_mock, \
+                self.assertRaisesRegex(ValueError, "北京时间.*SAMPLEUSDT.*15m.*TimeoutError"):
+            hermes.run(self.root, "crypto")
+        analyze_mock.assert_not_called()
+        self.assertFalse((self.root/str(CUTOFF)).exists())
+
+    def test_rate_limit_aborts_queue_without_repair(self):
+        for code in (418, 429):
+            with self.subTest(code=code), patch.object(market, "request",
+                    side_effect=market.HTTPError("url", code, "limited", {}, None)) as request:
+                result = market.fetch(self.folder, scope="crypto", workers=1)
+                self.assertEqual(request.call_count, 1)
+                self.assertEqual(len(result["errors"]), 2)
+                self.assertIn(str(code), result["errors"][0][2])
+
+    def test_permanent_http_error_not_retried(self):
+        with patch.object(market, "request", side_effect=market.HTTPError(
+                "url", 400, "invalid", {}, None)) as request:
+            result = market.fetch(self.folder, scope="crypto", workers=1)
+        self.assertEqual(request.call_count, 2)
+        self.assertEqual(len(result["errors"]), 2)
+
+    def test_metadata_retry_validates_before_storage(self):
+        (self.folder/"server.json.gz").unlink()
+        answers = iter([b"bad json", json.dumps({"serverTime": SERVER}).encode()])
+
+        def request(url):
+            return next(answers) if url == market.API+"time" else self.response(url)
+
+        with patch.object(market, "request", side_effect=request):
+            result = market.fetch(self.folder, scope="crypto", workers=1)
+        self.assertEqual(result["server_ms"], SERVER)
+
+    def test_metadata_limit_does_not_retry_or_cache_error(self):
+        server = self.folder/"server.json.gz"
+        server.unlink()
+        with patch.object(market, "request", side_effect=market.HTTPError(
+                "url", 429, "limited", {}, None)) as request:
+            with self.assertRaisesRegex(ValueError, "server.*429"):
+                market.fetch(self.folder, scope="crypto", workers=1)
+        self.assertEqual(request.call_count, 1)
+        self.assertFalse(server.exists())
+
+    def test_alpha_and_crypto_share_helpers_but_keep_independent_scopes(self):
+        token = dict(alphaId="ALPHA_99999", symbol="SAMPLE", chainId="56", contractAddress="0xabc",
+                     listingTime=1, offline=False, fullyDelisted=False)
+        self.save("alpha", [token])
+        with patch.object(market, "request", side_effect=self.response):
+            capture = market.fetch(self.folder, scope="online", workers=1)
+        self.assertEqual(list(capture["matches"]), ["SAMPLEUSDT"])
+        self.assertEqual(capture["cutoff_ms"], CUTOFF)
+        with self.assertRaisesRegex(ValueError, "another scope"):
+            self.fetch()

@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import fcntl
 import gzip
 import hashlib
+from http.client import IncompleteRead
 import json
 from math import isfinite
 import os
@@ -48,6 +49,43 @@ def store(path, raw):
 def request(url):
     with urlopen(Request(url, headers={"User-Agent": "bn-phase-engine/1.0"}), timeout=15) as stream:
         return stream.read()
+
+
+FETCH_ERRORS = (OSError, EOFError, ValueError, IncompleteRead)
+
+
+def transient(exc):
+    return not isinstance(exc, HTTPError) or 500 <= exc.code < 600
+
+
+def reason(exc):
+    return str(exc) or type(exc).__name__
+
+
+def metadata(name, url):
+    # Never freeze a truncated response in a resumable snapshot.
+    for attempt in range(2):
+        try:
+            raw = request(url)
+            value = json.loads(raw)
+            if name == "server":
+                if not isinstance(value, dict) or not str(value.get("serverTime")).isdecimal():
+                    raise ValueError("Invalid server time")
+            elif name == "official_contracts":
+                rows = value.get("symbols") if isinstance(value, dict) else None
+                if (not isinstance(rows, list) or not rows
+                        or not all(isinstance(r, dict) and r.get("symbol") for r in rows)):
+                    raise ValueError("Invalid contracts")
+            elif name == "official_tickers":
+                if not isinstance(value, list) or not all(isinstance(r, dict) and r.get("symbol") for r in value):
+                    raise ValueError("Invalid tickers")
+            elif name == "alpha":
+                parse_tokens(value)
+            return raw
+        except FETCH_ERRORS as exc:
+            if attempt or not transient(exc):
+                raise ValueError(f"{name}: {reason(exc)}") from exc
+            time.sleep(.5)
 
 
 def ticker_fresh(row, server):
@@ -118,7 +156,7 @@ def _fetch(folder, scope, workers):
     for name, url in sources:
         p = folder/(name+".json.gz")
         if not p.exists():
-            store(p, request(url))
+            store(p, metadata(name, url))
     server = int(unpack(folder/"server.json.gz")["serverTime"])
     exchange = unpack(folder/"official_contracts.json.gz")
     if scope == "crypto":
@@ -140,49 +178,67 @@ def _fetch(folder, scope, workers):
         return previous
     cutoff = scan_cutoff(server)
     abort = threading.Event()
-    def one(symbol, interval):
+
+    def one(symbol, interval, attempts):
         if abort.is_set():
-            return symbol, interval, "rate limit"
+            return "rate limit", False
         step, count = (Q, 499) if interval == "15m" else (H, hour_limit)
         end = cutoff//step*step
         onboard = int(universe[symbol]["perp_onboard_ts"])
         if onboard >= end:
-            return symbol, interval, None
+            return None, False
         minimum = min(count, (end - onboard//step*step)//step)
         file = folder/f"{symbol}-{interval}.json.gz"
         if file.exists():
             try:
                 parse_bars(unpack(file), step, end, onboard=onboard, minimum=minimum)
-                return symbol, interval, None
+                return None, False
             except (OSError, EOFError, ValueError):
                 pass  # A retry may replace a damaged file only with validated closed bars.
         query = urlencode(dict(symbol=symbol, interval=interval, endTime=end-1, limit=count))
-        for attempt in range(2):
+        for attempt in range(attempts):
+            if abort.is_set():
+                return "rate limit", False
             try:
                 raw = request(API+"klines?"+query)
                 parse_bars(json.loads(raw), step, end, onboard=onboard, minimum=minimum)
-                store(file, raw)
-                return symbol, interval, None
-            except HTTPError as exc:
-                if exc.code in (418, 429):
+            except FETCH_ERRORS as exc:
+                if isinstance(exc, HTTPError) and exc.code in (418, 429):
                     abort.set()
-                if exc.code < 500 or attempt:
-                    return symbol, interval, str(exc)
-            except (OSError, EOFError, ValueError) as exc:
-                if attempt:
-                    return symbol, interval, str(exc)
-            if abort.wait(1):
-                return symbol, interval, "rate limit"
-    errors = []
+                if not transient(exc) or attempt+1 == attempts:
+                    return reason(exc), transient(exc)
+                if abort.wait(1):
+                    return "rate limit", False
+            else:
+                store(file, raw)
+                return None, False
+
+    # Retry only failed series after the initial sweep. Keep the frozen cutoff,
+    # roster and all validated files. A rate limit cancels the entire repair pass.
+    failed, repaired = {}, []
+    jobs = [(s, i) for s in sorted(universe) for i in ("15m", "1h")]
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = [pool.submit(one,s,i) for s in sorted(universe) for i in ("15m","1h")]
-        for n, f in enumerate(as_completed(futures), 1):
-            s, i, error = f.result()
-            if error: errors.append([s,i,error])
-            if n % 100 == 0: print(n, "responses,", len(errors), "unavailable", flush=True)
+        for attempts in (2, 1):
+            if not jobs or abort.is_set():
+                break
+            futures = {pool.submit(one, s, i, attempts): (s, i) for s, i in jobs}
+            jobs = []
+            for n, future in enumerate(as_completed(futures), 1):
+                key = futures[future]
+                error, retry = future.result()
+                if error is not None:
+                    failed[key] = error
+                    if retry:
+                        jobs.append(key)
+                elif key in failed:
+                    repaired.append(list(key))
+                    del failed[key]
+                if n % 100 == 0:
+                    print(n, "responses,", len(failed), "unavailable", flush=True)
+    errors = [[s, i, error] for (s, i), error in failed.items()]
     info = {"capture_scope": scope, "hour_limit": hour_limit, "reviewed_alpha_pairs": reviewed, "unavailable_tickers": unavailable, "server_ms": server, "cutoff_ms": cutoff, "matches": universe,
             "excluded": meta["excluded"], "membership_sha256": meta["membership_sha256"],
-            "errors": sorted(errors), "sha256": {p.name:hashlib.sha256(p.read_bytes()).hexdigest()
+            "errors": sorted(errors), "repaired": sorted(repaired), "sha256": {p.name:hashlib.sha256(p.read_bytes()).hexdigest()
                                                for p in sorted(folder.glob("*.json.gz"))
                                                if p.stem.split(".")[0] not in ("contracts","tickers")}}
     temporary = manifest.with_suffix(".tmp")
