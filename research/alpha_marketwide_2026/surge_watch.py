@@ -4,7 +4,8 @@ from math import isfinite
 from statistics import median
 
 from beijing import DAY, midnight, stamp
-from first_move import FIVE, HOLD, LIQUID, MINUTE, Q, historical_identity
+from daily_moves import count, log, panel_hits, partial_bars, partial_hits
+from first_move import FIVE, HOLD, MINUTE, Q
 from paper_feed import DATA_ERRORS, bounded_call
 from risk_guide import RiskGuide
 from paper_timing import fresh_quote
@@ -12,16 +13,6 @@ from paper_timing import fresh_quote
 HOUR = 60*MINUTE
 LIMIT = 3
 KINDS = ("surge_early", "surge_confirm")
-
-
-def count(info, key):
-    info[key] = info.get(key, 0)+1
-
-
-def log(info, at, symbol, reason):
-    count(info, reason)
-    info.setdefault("recent", []).append(dict(at=at, time_bjt=stamp(at), symbol=symbol, reason=reason))
-    del info["recent"][:-20]
 
 
 def due(state, now):
@@ -79,37 +70,11 @@ def refresh(state, history, quarter, now):
 
 def rank_panel(state, history, day, quarter, now):
     info = state["surge"]
-    pool, hits = {}, []
-    info.update(quarter=quarter, pool=pool)
+    info.update(quarter=quarter, pool={})
     if len(info["slots"]) == LIMIT or info["uncertain"]:
         return
-    for symbol, (listed, bars) in history.items():
-        if (listed > day or symbol in info["slots"] or not historical_identity(symbol, day)["allowed"]
-                or len(bars) < 288 or bars[0][0] > day):
-            continue
-        opening = None
-        for i in range(len(bars)-(quarter-day)//FIVE, len(bars)):
-            b = bars[i]
-            if b[7] <= 0:
-                continue
-            opening = opening or b[1]
-            if b[2] >= opening*1.2:
-                break
-            at = int(b[0])+FIVE
-            if at <= info["through"] or b[4] < opening*1.08:
-                continue
-            end = i+1-(at % Q)//FIVE
-            if end < 288:
-                if listed > at-at%Q-DAY:
-                    continue
-                hits.append((at, symbol, opening, None))
-                break
-            if sum(v[7] for v in bars[end-288:end]) >= LIQUID:
-                hits.append((at, symbol, opening, b[4]))
-                break
-        else:
-            if sum(v[7] for v in bars[-288:]) >= LIQUID:
-                pool[symbol] = opening
+    pool, hits = panel_hits(history, info["slots"], info["through"], day, quarter, 1.08)
+    info["pool"] = pool
     select(state, day, hits, now)
     info["through"] = quarter
     if info["uncertain"] or len(info["slots"]) == LIMIT:
@@ -118,19 +83,7 @@ def rank_panel(state, history, day, quarter, now):
 
 def rank_partial(state, bars, now):
     info = state["surge"]
-    hits = []
-    for symbol, opening in list(info["pool"].items()):
-        for b in bars[symbol]:
-            if b[7] <= 0:
-                continue
-            opening = opening or b[1]
-            if b[2] >= opening*1.2:
-                del info["pool"][symbol]
-                break
-            if b[4] >= opening*1.08:
-                hits.append((int(b[0])+FIVE, symbol, opening, b[4]))
-                del info["pool"][symbol]
-                break
+    hits = partial_hits(info["pool"], bars, 1.08)
     select(state, info["day"], hits, now)
     info["through"] = now
     if len(info["slots"]) == LIMIT:
@@ -242,17 +195,9 @@ def scan(state, feed, now, clock, history, shared, guide, deadline):
         return
     if now != quarter and info.get("quarter") == quarter:
         symbols = set(info["pool"]) | {w["symbol"] for w in info["active"].values()}
-        n = (now-quarter)//FIVE
-        data = dict(shared or {})
-        missing = sorted(symbols-data.keys())
-        if missing and not feed.retry_after and clock() < deadline:
-            data.update(feed.lite_bars(missing, now, n, deadline))
-        def valid(bars):
-            return len(bars) == n and all(b[0] == quarter+i*FIVE and b[6]+1 == b[0]+FIVE
-                                          for i, b in enumerate(bars))
-
-        if not all(valid(data.get(s, ())) for s in symbols) or clock() >= deadline:
-            raise ValueError("Incomplete or late surge batch")
+        data = partial_bars(symbols, feed, now, clock, shared, deadline)
+        if shared is not None:
+            shared.update(data)
         rank_partial(state, data, now)
     follow(state, data, feed, now, clock, deadline, guide)
 
@@ -308,8 +253,10 @@ def track(p, bar):
             p["result"] = "closed"
 
 
-def settle(info, feed, now, clock, deadline):
-    for p in info["samples"]:
+def settle(info, feed, now, clock, deadline, *, samples=None):
+    if samples is None:
+        samples = info["samples"]
+    for p in samples:
         if "result" in p or p["checked"] >= now:
             continue
         if feed.retry_after or clock() >= deadline:

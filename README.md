@@ -87,6 +87,11 @@ hermes cron list
 希望多看一些已确认的信号时，给原任务加上 `--watch-b`，组合为 `--no-prealerts --watch-b`。
 满足主动成交条件的 B 级信号只供人工观察，不占模拟仓位，不发送后续止损或退出提醒。
 
+可选的[日涨 6% 持续买盘分级](research/alpha_marketwide_2026/PAPER.md#日涨-6-持续买盘分级)沿用原每分钟任务。
+追加 `--buy-flow-watch notify`，按北京时间每天先观察 20 个合约，只推重点和优先档。
+`all` 包含普通档，`log` 仅记账，默认 `off`。保留 `--surge-watch notify` 可以同时对照原 8% 观察与突破确认。
+两个模块独立排名，均不下单。用 `--status` 查看 `buy_flow_watch` 和 `surge_watch`。
+
 可选的[轻量异动雷达](research/alpha_marketwide_2026/LITE_RADAR.md)在两个完整扫描之间检查第 5 和第 10 分钟。
 给原任务加 `--lite-radar log` 可只做记录，改为 `--lite-radar notify` 才推送异动。按北京时间每天最多选中 20 条，同币冷却 30 分钟。默认关闭，不影响原策略分级。
 

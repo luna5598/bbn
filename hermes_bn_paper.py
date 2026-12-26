@@ -12,6 +12,7 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent/"research/alpha_marketwide_2026"))
 from beijing import stamp
+import buy_flow_watch as BF
 import continuation_watch as C
 import extended_retest as X
 import surge_watch as S
@@ -31,12 +32,13 @@ def save(path, state):
 
 def observation_lines(output):
     """Fold only simultaneous bullish observations. Preserve each event in the ledger."""
-    keys = {(e["at"], e["symbol"]) for e in output if e["kind"] in S.KINDS}
+    moves = S.KINDS+(BF.KIND,)
+    keys = {(e["at"], e["symbol"]) for e in output if e["kind"] in moves}
     groups = {}
     for i, e in enumerate(output):
         key = e["at"], e.get("symbol")
         kind = e["kind"]
-        compatible = (kind in S.KINDS+X.KINDS+C.KINDS+("restart", "restart_break")
+        compatible = (kind in moves+X.KINDS+C.KINDS+("restart", "restart_break")
                       or (kind == "lite" and e.get("observation", {}).get("side") == "多"))
         groups.setdefault(key if compatible and key in keys else i, []).append(e)
     for parts in groups.values():
@@ -45,7 +47,7 @@ def observation_lines(output):
             continue
         labels = {"lite": "轻量异动", "surge_early": "日内大涨观察",
                   "restart": "接近昨高", "continuation_early": "强市整理", "extended_touch": "扩展回踩"}
-        primary = next(e for e in parts if e["kind"] in S.KINDS)
+        primary = next(e for e in parts if e["kind"] in moves)
         lines = [primary["text"]]
         for e in parts:
             if e is primary:
@@ -59,7 +61,7 @@ def observation_lines(output):
 
 
 def emit(path, state, *, restart=None, recheck=None, extended=None, continuation=None,
-         lite=None, watch_b=None, prealerts=None, surge=None):
+         lite=None, watch_b=None, prealerts=None, surge=None, buy_flow=None):
     if not state["outbox"]:
         return False
     ready = now_ms()
@@ -87,6 +89,12 @@ def emit(path, state, *, restart=None, recheck=None, extended=None, continuation
                 info[key] = info.get(key, 0)+1
                 continue
         expired = ready >= item["at"]+MINUTE
+        if item["kind"] == BF.KIND:
+            info = state["buy_flow"]
+            mode = info["mode"] if buy_flow is None else buy_flow
+            if expired or not BF.notify(mode, item["observation"]["tier"]):
+                S.count(info, "stale" if expired else "suppressed")
+                continue
         if item["kind"] in S.KINDS:
             info = state["surge"]
             mode = info["mode"] if surge is None else surge
@@ -119,7 +127,7 @@ def emit(path, state, *, restart=None, recheck=None, extended=None, continuation
         save(path, state)
         return False
     label = stamp(ready, seconds=True)
-    manual = ("watch_b", "lite", "restart", "restart_break", "restart_recheck")+X.KINDS+C.KINDS+S.KINDS
+    manual = ("watch_b", "lite", "restart", "restart_break", "restart_recheck", BF.KIND)+X.KINDS+C.KINDS+S.KINDS
     channel = "人工观察" if all(e["kind"] in manual for e in fresh) else "模拟盘"
     lines = [f"BBN Alpha {channel} · {label} 北京时间"]
     # Keep the saved queue untouched if stdout fails before the ledger is committed.
@@ -179,17 +187,19 @@ def claim(path, directory, at):
 
 
 def process(path, state, at, prealerts, watch_b, market_root, lite, restart="off", guide=None, cap=None,
-            recheck=False, extended="off", continuation="off", surge="off"):
+            recheck=False, extended="off", continuation="off", surge="off", buy_flow="off"):
     emitted = emit(path, state, restart=restart, recheck=recheck, extended=extended,
-                   continuation=continuation, lite=lite, watch_b=watch_b, prealerts=prealerts, surge=surge)
-    if not due(state, at, prealerts=prealerts, lite=lite, restart=restart, continuation=continuation, surge=surge):
+                   continuation=continuation, lite=lite, watch_b=watch_b, prealerts=prealerts,
+                   surge=surge, buy_flow=buy_flow)
+    if not due(state, at, prealerts=prealerts, lite=lite, restart=restart, continuation=continuation,
+               surge=surge, buy_flow=buy_flow):
         return
     # Allow a just-closed candle to become available. Never shift the signal clock.
     time.sleep(max(0, (at+2000-now_ms())/1000))
     configure_proxy()
     errors = tick(state, PublicFeed(lite=lite != "off"), at, prealerts=prealerts,
                   watch_b=watch_b, lite=lite, restart=restart, guide=guide, cap=cap, recheck=recheck,
-                  extended=extended, continuation=continuation, surge=surge)
+                  extended=extended, continuation=continuation, surge=surge, buy_flow=buy_flow)
     link_alerts(state["outbox"], market_root)
     save(path, state)
     emitted = emit(path, state) or emitted
@@ -202,7 +212,8 @@ def process(path, state, at, prealerts, watch_b, market_root, lite, restart="off
 
 
 def run(directory, *, prealerts=True, watch_b=False, report=False, skips=False, isolated=False, lite="off",
-        restart="off", guide=None, cap=None, recheck=False, extended="off", continuation="off", surge="off"):
+        restart="off", guide=None, cap=None, recheck=False, extended="off", continuation="off",
+        surge="off", buy_flow="off"):
     directory = directory.expanduser().resolve()
     directory.mkdir(exist_ok=True, parents=True)
     path = directory/"paper.json"
@@ -235,7 +246,8 @@ def run(directory, *, prealerts=True, watch_b=False, report=False, skips=False, 
             if claim(lease, directory, at):
                 market_root = directory if isolated else Path(os.environ.get("BN_STATE_DIR", root))
                 return process(path, state, at, prealerts, watch_b, market_root, lite, restart, guide, cap,
-                               recheck=recheck, extended=extended, continuation=continuation, surge=surge)
+                               recheck=recheck, extended=extended, continuation=continuation, surge=surge,
+                               buy_flow=buy_flow)
 
 
 def main():
@@ -250,6 +262,8 @@ def main():
                         help="Show confirmed B signals with >=60%% directional taker flow for manual review only")
     parser.add_argument("--lite-radar", choices=("off", "log", "notify"), default="off",
                         help="Optional early five-minute observations. Log locally or notify for manual review.")
+    parser.add_argument("--buy-flow-watch", choices=("off", "log", "notify", "all"), default="off",
+                        help="Grade the first 20 daily 6%% moves. notify sends sustained buying, all sends all tiers.")
     parser.add_argument("--surge-watch", choices=("off", "log", "notify"), default="off",
                         help="Track the first three Beijing-day 8%% moves and volume/OI breakouts. No orders.")
     parser.add_argument("--restart-watch", choices=("off", "log", "notify"), default="off",
@@ -292,7 +306,8 @@ def main():
         return run(args.state or default, prealerts=not args.no_prealerts, watch_b=args.watch_b, report=args.status,
                    skips=args.skips, isolated=args.isolated, lite=args.lite_radar,
                    restart=args.restart_watch, guide=guide, cap=cap, recheck=args.restart_recheck,
-                   extended=args.extended_retest, continuation=args.continuation_watch, surge=args.surge_watch)
+                   extended=args.extended_retest, continuation=args.continuation_watch, surge=args.surge_watch,
+                   buy_flow=args.buy_flow_watch)
     except (OSError, ValueError, KeyError, TypeError) as exc:
         print(f"BBN 模拟盘运行失败 | {exc}", file=sys.stderr)
         return 1
