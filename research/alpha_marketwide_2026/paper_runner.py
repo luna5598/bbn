@@ -4,6 +4,7 @@ from math import isfinite
 import time
 
 from beijing import ZONE, day_number, midnight, stamp
+import burst_watch as BW
 import buy_flow_watch as BF
 import continuation_watch as C
 import entry_grade as G
@@ -361,11 +362,13 @@ def panel_due(state, now):
             (not failed["retried"] and now >= failed["at"]+FIVE and now % FIVE == 0))
 
 
-def due(state, now, *, prealerts=True, lite="off", restart="off", continuation="off", surge="off", buy_flow="off"):
+def due(state, now, *, prealerts=True, lite="off", restart="off", continuation="off", surge="off", buy_flow="off", burst="off"):
     """A scheduler tick is not a scan. No API calls on idle minutes."""
     if now <= state["last"] or now < state["retry_after"]:
         return False
     if state["positions"] or state["pending"] or panel_due(state, now):
+        return True
+    if burst != "off" and BW.due(state, now):
         return True
     if buy_flow != "off" and BF.due(state, now):
         return True
@@ -473,12 +476,12 @@ def restart_tick(state, feed, now, clock, history, shared, idle):
 
 def tick(state, feed, now, *, clock=now_ms, prealerts=True, watch_b=False, lite="off",
          restart="off", guide=None, cap=None, recheck=False, extended="off", continuation="off",
-         surge="off", buy_flow="off"):
+         surge="off", buy_flow="off", burst="off"):
     """Consume a single minute. Catch up exits, but never backfill missed entries."""
     if now % MINUTE:
         raise ValueError("Expected a minute boundary")
     if not due(state, now, prealerts=prealerts, lite=lite, restart=restart, continuation=continuation,
-               surge=surge, buy_flow=buy_flow):
+               surge=surge, buy_flow=buy_flow, burst=burst):
         return []
     state["watch_b_enabled"] = watch_b
     state["lite_mode"] = lite
@@ -549,7 +552,7 @@ def tick(state, feed, now, *, clock=now_ms, prealerts=True, watch_b=False, lite=
             state.pop("panel_failure", None)
             panels[str(quarter)] = latest
             new_panel = latest
-            if restart != "off" or surge != "off" or buy_flow != "off":
+            if restart != "off" or surge != "off" or buy_flow != "off" or burst != "off":
                 history = getattr(feed, "history", None)
             state["scan_ms"] = clock()-started
             state["queue"].extend(dict(s) for s in latest["sources"])
@@ -606,6 +609,12 @@ def tick(state, feed, now, *, clock=now_ms, prealerts=True, watch_b=False, lite=
         shared = {}
     S.tick(state, feed, now, clock, surge, history, shared, guide, not errors)
     BF.tick(state, feed, now, clock, buy_flow, history, shared, guide, not errors)
+    BW.tick(state, feed, now, clock, burst, history, shared, guide, not errors)
+    if burst == "notify" and state["outbox"]:
+        deadline = min(now+50_000, clock()+800)
+        for event in state["outbox"]:
+            if event["kind"] == BW.KIND and event["at"] == now:
+                BW.annotate_book(event, read_book(feed, event["symbol"], now, clock, deadline))
     expire(state, now, inclusive=True)
     state["last"] = now
     state["retry_after"] = feed.retry_after
@@ -626,7 +635,7 @@ def status(state):
                 last_panel_bjt=stamp(panel["at"]) if panel.get("at") else None,
                 lite_radar=L.status(state, stamp), extended_retest=X.status(state),
                 continuation_watch=C.status(state), surge_watch=S.status(state),
-                buy_flow_watch=BF.status(state),
+                buy_flow_watch=BF.status(state), burst_watch=BW.status(state),
                 restart_watch=W.status(state, stamp), risk_guide=state.get("risk_guide"),
                 risk_cap=state.get("risk_cap"),
                 radar_contexts=len(linked), radar_matches=len(matches),

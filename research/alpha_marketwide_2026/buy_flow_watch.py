@@ -131,6 +131,8 @@ def scan(state, feed, now, clock, history, shared, guide, deadline):
     if now % FIVE or now == quarter or info.get("quarter") != quarter or not info["pool"]:
         return
     data = partial_bars(set(info["pool"]), feed, now, clock, shared, deadline)
+    if shared is not None:
+        shared.update(data)
     hits = partial_hits(info["pool"], data, FACTOR)
     info["through"] = now
     observe(state, hits, now, lambda s: (info["tail"][s]+flow(data[s]))[-3:], guide)
