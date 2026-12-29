@@ -272,6 +272,64 @@ class TrendTests(unittest.TestCase):
         self.assertFalse(self.step(at+2*F))
         self.assertEqual(self.state["trend"]["missed_reentry"], 1)
 
+    def test_busy_uses_complete_shared_bars_without_requesting_missing_ones(self):
+        for complete in (False, True):
+            self.setUp()
+            self.feed.data = setup(D+F)
+            self.step(D)
+            now = D+F
+            shared = {SYM: [self.feed.data[D]]} if complete else {}
+            with patch.object(self.feed, "lite_bars") as batch, patch.object(self.feed, "bars") as minute:
+                W.tick(self.state, self.feed, now, lambda: now+2000, "notify",
+                       None, shared, None, False, True)
+                batch.assert_not_called()
+                minute.assert_not_called()
+            self.assertEqual([e["kind"] for e in self.state["outbox"]], ["trend"] if complete else [])
+            self.assertEqual(self.state["trend"].get("scan_error", 0), int(not complete))
+
+    def test_failed_sample_only_counts_once_per_tick(self):
+        at = D+15*W.HOUR
+        self.feed.data = setup(at)
+        self.step(at)
+        with patch.object(self.feed, "bars", side_effect=TimeoutError()) as request:
+            for i, minutes in enumerate((35, 40, 45), start=1):
+                now = at+minutes*M
+                TW.follow(self.state, self.feed, now, lambda: now+2000, now+12000, False)
+                p = TW.focused(self.state)[0]
+                self.assertEqual(request.call_count, i)
+                self.assertEqual(p["failures"], i)
+                self.assertEqual(p.get("result"), "unresolved" if i == 3 else None)
+
+    def test_unresolved_position_cannot_authorize_overlapping_reentry(self):
+        at = D+15*W.HOUR
+        self.state["burst"] = dict(mode="notify", day=D, slots=[], samples=[])
+        TW.begin(self.state, at, "notify")
+        def candles(symbol, step, end, count):
+            if symbol == "FIRST" and end > at+F:
+                raise TimeoutError()
+            def minute(t):
+                if t == at+F+M:
+                    return bar(t, 100, 103, 99, 102)
+                if t == at+4*F-M:
+                    return bar(t, 101, 105, 101, 105)
+                return bar(t)
+            return [minute(t) for t in range(end-count*M, end, M)]
+        self.feed.bars = candles
+        for i in range(5):
+            now = at+i*F
+            if i < 2:
+                W.observe(self.state, [priority(now, ("FIRST", "SECOND")[i])], now, None, None)
+            self.state["outbox"] = []
+            TW.follow(self.state, self.feed, now, lambda: now+2000, now+12000, False)
+            self.assertFalse(self.state["outbox"])
+        a, b = TW.focused(self.state)
+        self.assertEqual((a["follow"], b["follow"]), ("unresolved", "overlap"))
+        self.assertEqual(self.state["trend"]["free"], at+M+W.HOUR*6)
+        next_at = at+6*W.HOUR
+        W.observe(self.state, [priority(next_at, "THIRD")], next_at, None, None)
+        TW.follow(self.state, self.feed, next_at+F, lambda: next_at+F+2000, next_at+F+12000, False)
+        self.assertEqual(TW.focused(self.state)[-1]["follow"], "open")
+
 
 if __name__ == "__main__":
     unittest.main()

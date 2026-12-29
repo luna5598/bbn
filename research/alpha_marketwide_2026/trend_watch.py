@@ -4,7 +4,7 @@ from dataclasses import asdict
 from beijing import midnight, stamp
 from buy_flow_watch import next_sample, summary
 from daily_moves import log, reached
-from first_move import FIVE, MINUTE, Q
+from first_move import FIVE, HOLD, MINUTE, Q
 from paper_feed import DATA_ERRORS, bounded_call
 from risk_guide import RiskGuide
 from surge_watch import HOUR, settle
@@ -191,6 +191,10 @@ def follow(state, feed, now, clock, deadline, busy):
                     settle(info, feed, now, clock, deadline, samples=[p])
                 if "exit_at" not in p:
                     if "result" in p:
+                        # Missing open means no trade. Failed history cannot prove
+                        # when a possible position was released, so bound it by HOLD.
+                        if p["result"] == "unresolved":
+                            info["free"] = p["at"]+MINUTE+HOLD
                         p["follow"] = "unresolved"
                         continue
                     break  # Do not infer that the single slot is free.

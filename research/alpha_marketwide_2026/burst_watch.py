@@ -314,7 +314,9 @@ def tick(state, feed, now, clock, mode, history, shared, guide, idle, trend=Fals
         extra = state["trend"]
         if history or now % FIVE == 0:
             try:
-                hits = scan(extra, history, shared, now, feed, clock, deadline, TW.breakout)
+                # Zero permits fresh complete shared bars, without any optional I/O.
+                hits = scan(extra, history, shared, now, feed, clock, 0 if busy else deadline,
+                            TW.breakout)
                 if clock() < now+50_000:
                     TW.observe(state, hits, now, guide)
                 elif hits:

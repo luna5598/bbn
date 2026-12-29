@@ -257,7 +257,8 @@ def settle(info, feed, now, clock, deadline, *, samples=None):
     if samples is None:
         samples = info["samples"]
     for p in samples:
-        if "result" in p or p["checked"] >= now:
+        # A focus sample can be scheduled by both follow-up and ordinary settlement.
+        if "result" in p or p["checked"] >= now or p.get("failed_at") == now:
             continue
         if feed.retry_after or clock() >= deadline:
             return
@@ -272,8 +273,10 @@ def settle(info, feed, now, clock, deadline, *, samples=None):
                 if "result" in p:
                     break
             p.pop("failures", None)
+            p.pop("failed_at", None)
         except DATA_ERRORS:
             log(info, now, p["symbol"], "sample_error")
+            p["failed_at"] = now
             p["failures"] = p.get("failures", 0)+1
             if p["failures"] >= 3:
                 p["result"] = "unresolved"
