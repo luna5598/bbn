@@ -162,7 +162,8 @@ def next_sample(info, now):
         if "result" in p:
             continue
         start = p["at"]+MINUTE
-        target = start+(30*MINUTE if p["checked"] == start else HOLD)
+        # Trend follow-up can advance the same sample before the 30m measurement.
+        target = start+(30*MINUTE if p["checked"] < start+30*MINUTE else HOLD)
         if now >= target:
             return p
 

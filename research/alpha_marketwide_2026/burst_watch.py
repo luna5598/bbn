@@ -2,6 +2,8 @@
 from dataclasses import asdict
 from math import isfinite
 
+import trend_watch as TW
+
 from beijing import DAY, midnight, stamp
 from buy_flow_watch import next_sample, recover, summary
 from daily_moves import log, partial_bars, reached
@@ -11,8 +13,8 @@ from risk_guide import RiskGuide
 from surge_watch import HOUR, settle
 
 KIND = "burst"
-LIMIT = 4
-POOL_LIMIT = 20
+LIMIT = TW.LIMIT
+POOL_LIMIT = TW.POOL_LIMIT
 LABELS = {"A+": "🟢 A+ 优先观察", "A": "🟡 A 观察", "extra": "🔵 补充观察"}
 
 
@@ -30,11 +32,13 @@ def breakout(symbol, bar, previous, quote24):
                 rise=close/op-1, ratio=volume*12/hourly, buy=buy/volume)
 
 
-def pair(bar):
-    return (bar[2] if bar[7] else 0, bar[7])
+def pair(bar, detector=breakout):
+    # Preserve the legacy two-field burst cache for upgrades and rollbacks.
+    baseline = (bar[2] if bar[7] else 0, bar[7])
+    return baseline if detector is breakout else baseline+(bar[1], bar[4], bar[10])
 
 
-def build(history, day, quarter, through, seen):
+def build(history, day, quarter, through, seen, detector=breakout):
     """Reconstruct missed first hits, and compact baselines for the next two closes."""
     hits, pool, missing = [], {}, []
     for symbol, (listed, bars) in history.items():
@@ -51,7 +55,7 @@ def build(history, day, quarter, through, seen):
                 break
             if b[0]+FIVE <= through or b[0] < listed+DAY or b[7] < 100_000:
                 continue
-            row = breakout(symbol, b, [pair(v) for v in bars[i-12:i]],
+            row = detector(symbol, b, [pair(v, detector) for v in bars[i-12:i]],
                            sum(v[7] for v in bars[i-288:i]) if i >= 288 else None)
             if row:
                 if i < 288:
@@ -61,13 +65,13 @@ def build(history, day, quarter, through, seen):
                 break
         else:
             # Each suffix excludes the future partial-quarter bars, added at scan time.
-            pool[symbol] = dict(opening=opening, tail=[pair(v) for v in bars[-12:]],
+            pool[symbol] = dict(opening=opening, tail=[pair(v, detector) for v in bars[-12:]],
                                 totals=[sum(v[7] for v in bars[-n:])
                                         if listed <= quarter-n*FIVE else None for n in (288, 287)])
     return hits, pool, missing
 
 
-def partial(pool, data):
+def partial(pool, data, detector=breakout):
     hits = []
     for symbol, ctx in pool.items():
         previous = ctx["tail"].copy()
@@ -79,30 +83,30 @@ def partial(pool, data):
                     break
                 total = ctx["totals"][i]
                 if total is not None:
-                    row = breakout(symbol, b, previous[-12:], total+added)
+                    row = detector(symbol, b, previous[-12:], total+added)
                     if row:
                         hits.append(row)
                         break
-            previous.append(pair(b))
+            previous.append(pair(b, detector))
             added += b[7]
     return hits
 
 
-def refresh(info, history, day, quarter, feed, clock, deadline):
+def refresh(info, history, day, quarter, feed, clock, deadline, detector=breakout):
     if info.get("pool_day") != day:
         info.update(pool_day=day, seen=[], through=day, pool={}, quarter=None)
-    hits, pool, missing = build(history, day, quarter, info["through"], info["seen"])
+    hits, pool, missing = build(history, day, quarter, info["through"], info["seen"], detector)
     if missing:
         # Only extend symbols with a plausible pre-start breakout. Never guess ranks.
         full = recover(history, missing, day, feed, clock, deadline)
-        hits, pool, missing = build(full, day, quarter, info["through"], info["seen"])
+        hits, pool, missing = build(full, day, quarter, info["through"], info["seen"], detector)
         if missing:
             raise ValueError("Incomplete burst warmup")
     info.update(pool=pool, quarter=quarter, through=quarter)
     return hits
 
 
-def scan(info, history, shared, now, feed, clock, deadline):
+def scan(info, history, shared, now, feed, clock, deadline, detector=breakout):
     quarter = now//Q*Q
     live = []
     if history:
@@ -110,14 +114,16 @@ def scan(info, history, shared, now, feed, clock, deadline):
         day = midnight(quarter)
         if quarter == day:
             # Last candle still uses yesterday's open. Notification quotas use T.
-            hits = refresh(info, history, day-DAY, quarter, feed, clock, deadline)
+            hits = refresh(info, history, day-DAY, quarter, feed, clock, deadline, detector)
             live.extend(rank(info, hits, now))
-        hits = refresh(info, history, day, quarter, feed, clock, deadline)
+        hits = refresh(info, history, day, quarter, feed, clock, deadline, detector)
         live.extend(rank(info, hits, now))
     if (now % FIVE == 0 and now != quarter and info.get("quarter") == quarter
             and info["pool"] and len(info["seen"]) < POOL_LIMIT):
         data = partial_bars(set(info["pool"]), feed, now, clock, shared, deadline)
-        live.extend(rank(info, partial(info["pool"], data), now))
+        if shared is not None:
+            shared.update(data)
+        live.extend(rank(info, partial(info["pool"], data, detector), now))
         info["through"] = now
     return live
 
@@ -220,7 +226,15 @@ def observe(state, rows, now, market, guide):
         info["samples"].append(dict(row, checked=now+MINUTE, settings=asdict(g),
                                     stop=-g.risk_u, peak=0., race="neither"))
         del info["samples"][:-1200]
-        if selected and info["mode"] == "notify":
+        if not selected:
+            continue
+        sample = info["samples"][-1]
+        if "trend" in state and TW.merged(state["trend"]):
+            # Retain original slot and grading even if the merged quota is full.
+            if not TW.admit(state["trend"], sample, supplement=False):
+                continue
+            row = dict(row, slot=sample["focus_slot"])
+        if info["mode"] == "notify":
             state["outbox"].append(dict(kind=KIND, symbol=symbol, at=now,
                                         observation=row, text=render(row)))
 
@@ -266,20 +280,23 @@ def annotate_book(event, book):
     event["text"] += f"\n卖一 {book['ask']:.9g} · 较信号收盘 {drift:+.2%}{note}"
 
 
-def due(state, now):
+def due(state, now, trend=False):
     info = state.get(KIND, {})
-    return (now % FIVE == 0 and info.get("quarter") == now//Q*Q
+    return ((trend and TW.due(state, now))
+            or now % FIVE == 0 and info.get("quarter") == now//Q*Q
             and bool(info["pool"]) and len(info["seen"]) < POOL_LIMIT
             or next_sample(info, now) is not None)
 
 
-def tick(state, feed, now, clock, mode, history, shared, guide, idle):
+def tick(state, feed, now, clock, mode, history, shared, guide, idle, trend=False):
     if mode == "off" and KIND not in state:
         return
     info = state.setdefault(KIND, dict(samples=[], pool={}, seen=[]))
     info["mode"] = mode
     if info.get("day") != midnight(now):
         info.update(day=midnight(now), slots=[])
+    if trend or "trend" in state:
+        TW.begin(state, now, mode if trend else "off")
     if mode == "off":
         info.update(pool={}, quarter=None)
         return
@@ -293,6 +310,19 @@ def tick(state, feed, now, clock, mode, history, shared, guide, idle):
     except DATA_ERRORS as exc:
         log(info, now, None, "scan_error")
         info["error"] = dict(at=now, message=str(exc))
+    if trend:
+        extra = state["trend"]
+        if history or now % FIVE == 0:
+            try:
+                hits = scan(extra, history, shared, now, feed, clock, deadline, TW.breakout)
+                if clock() < now+50_000:
+                    TW.observe(state, hits, now, guide)
+                elif hits:
+                    log(extra, now, None, "late")
+            except DATA_ERRORS as exc:
+                log(extra, now, None, "scan_error")
+                extra["error"] = dict(at=now, message=str(exc))
+        TW.follow(state, feed, now, clock, deadline, busy)
     if not busy and not state["outbox"]:
         sample = next_sample(info, now)
         if sample:

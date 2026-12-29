@@ -90,6 +90,9 @@ hermes cron list
 新增[Alpha 突发启动分级](research/alpha_marketwide_2026/PAPER.md#alpha-突发启动分级)。在原每分钟任务追加 `--burst-watch notify` 立即提醒 A+、A，按北京时间 15:00 起有条件补充至 2 条，三档合计每天最多 4 条。
 默认关闭，`log` 只记录。原策略独立对照，不下单。用 `--status` 查看 `burst_watch`。
 
+要加上[全天两倍放量与保本后二次提醒](research/alpha_marketwide_2026/PAPER.md#全天两倍放量与保本后二次提醒)，在上述任务追加 `--trend-watch`，即 `--burst-watch notify --trend-watch`。
+全天独立观察，15:00 起最多一条可进入每日四个重点名额。二次确认只提醒和记录。用 `--status` 对照 `trend_watch` 和原 `burst_watch`。
+
 可选的[日涨 6% 持续买盘分级](research/alpha_marketwide_2026/PAPER.md#日涨-6-持续买盘分级)沿用原每分钟任务。
 追加 `--buy-flow-watch notify`，按北京时间每天先观察 20 个合约，只推重点和优先档。
 `all` 包含普通档，`log` 仅记账，默认 `off`。保留 `--surge-watch notify` 可以同时对照原 8% 观察与突破确认。
